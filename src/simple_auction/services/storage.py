@@ -45,6 +45,19 @@ def journal_path(workbook: Path) -> Path:
     return workbook.parent / f".{workbook.name}.transaction"
 
 
+def _discard_journal(journal: Path) -> None:
+    """Remove a finished journal. The manifest goes first and durably, because a
+    manifest without a commit marker means "roll back"; a partial rmtree must never
+    leave that state behind, or a later recovery would revert completed work."""
+    manifest = journal / "manifest.json"
+    if manifest.exists():
+        manifest.unlink()
+    # Also flush on retry: a previous unlink may have succeeded while its
+    # directory flush failed, leaving the removal not yet durable.
+    _sync_directory(journal)
+    shutil.rmtree(journal)
+
+
 def recover(journal: Path) -> None:
     """Roll back an interrupted commit; committed journals only need cleanup.
 
@@ -67,7 +80,7 @@ def recover(journal: Path) -> None:
                     original = (journal / entry["backup"]).read_bytes()
                     if not path.exists() or path.read_bytes() != original:
                         atomic_write(path, original)
-        shutil.rmtree(journal)
+        _discard_journal(journal)
 
 
 def commit(changes: dict[Path, bytes | None], journal: Path) -> None:
@@ -103,6 +116,6 @@ def commit(changes: dict[Path, bytes | None], journal: Path) -> None:
         # Failure to clean a committed journal is not a failed save. Recovery will
         # finish cleanup next time, without restoring stale data.
         try:
-            shutil.rmtree(journal)
+            _discard_journal(journal)
         except OSError as e:
             log.warning("Save committed; journal cleanup pending at %s: %s", journal, e)

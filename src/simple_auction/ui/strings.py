@@ -12,14 +12,36 @@ ADD_LOT_TIP = "Add a lot to this auction"
 NEW_LOT = "New lot"
 NEW_LOT_TIP = "Add the next lot to this auction (Ctrl+N)"
 EXPORT_AUCTION = "Export to CSV or Excel…"
+CHECK_AUCTION = "Check lots with AI…"
 DELETE = "Delete"
 DELETE_N = "Delete {n} items"
 SIDEBAR_SEARCH = "Search lots"
 SIDEBAR_NO_MATCH = "No lots match your search."
 SIDEBAR_EMPTY = "No auctions yet. Create one to start cataloguing."
 SIDEBAR_ATTENTION = "Needs attention ({n})"
-SIDEBAR_ATTENTION_TIP = "Show only lots that still need a title or condition"
+SIDEBAR_ATTENTION_TIP = (
+    "Show only lots that still need a title or condition, or have open AI check "
+    "findings"
+)
 INCOMPLETE_TIP = "Still needs: {fields}"
+AI_FINDINGS_TIP = "AI check: {n} open finding(s) — select the lot to review them"
+
+# AI check findings of the open lot, shown above its fields
+FINDINGS_CARD = "AI check: {n} open finding(s)"
+FINDING_SUGGESTION = "Suggested fix: {text}"
+FINDING_ACCEPT = "Accept"
+FINDING_ACCEPT_TIP = "Save the suggested fix into this lot"
+FINDING_NO_FIX_TIP = (
+    "Nothing to apply automatically: fix it in the lot's fields, then Dismiss"
+)
+FINDING_DISMISS = "Dismiss"
+FINDING_DISMISS_TIP = "Hide this finding without changing the lot"
+FINDING_FIELD_TIP = "Show this field"
+FINDINGS_STALE = (
+    "This lot changed since the check: fixes can't be applied until you check "
+    "again, but findings can be dismissed."
+)
+FINDINGS_UNSAVED = "Save your edits to this lot before accepting a fix."
 
 # Lot editor
 LOT_HEADING = "Lot #{n}"
@@ -68,6 +90,12 @@ DESC = "Description"
 OWNER = "Owner"
 BOOK_NO = "Book #"
 BARREL_LENGTH = "Barrel length"
+CHOKE_SIZE = "Choke size"
+CHOKE_SIZE_PLACEHOLDER = "e.g. Full or Modified"
+CHOKE_SIZE_MISSING = "Needed for a shotgun: enter its choke size."
+CHOKE_TYPE = "Choke type"
+CHOKE_TYPE_PLACEHOLDER = "e.g. Fixed or Removable"
+CHOKE_TYPE_MISSING = "Needed for a shotgun: enter its choke type."
 CA_LEGALITY = "CA legality"
 C_AND_R = "C&&R"  # "&&" shows a literal "&" in a Qt label
 C_AND_R_CHECK = "C&&R"
@@ -504,7 +532,7 @@ CATALOGUE_NAV = "Catalogue"
 OUTPUT_NAV = "Output"
 COMPLETED_TODAY = "{lots} completed today"
 COMPLETED_TODAY_TIP = (
-    "Lots that became ready to publish today (every check in the work queue passed)."
+    "Lots whose catalogue information was completed today. Photos can be added later."
 )
 HISTORY_UNLOCKED = "Elevated access is on. Output appears in the header."
 LOCK_HISTORY = "Remove elevated privileges"

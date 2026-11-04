@@ -3,6 +3,7 @@ import logging
 import subprocess
 from collections import defaultdict
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -26,6 +29,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -38,11 +42,13 @@ from simple_auction.models import Lot
 from simple_auction.services import (
     api_key,
     catalogue,
+    check_findings,
     dossier,
     excel,
     importer,
     kpi,
     lookup,
+    lot_check,
     lot_details,
     network,
     numbering,
@@ -57,9 +63,11 @@ from simple_auction.services.image import archive_removed, lot_photo_files
 from simple_auction.services.updates import is_frozen
 from simple_auction.ui import strings, theme
 from simple_auction.ui.background import PhotoFixThread, run_io
+from simple_auction.ui.components.lot_findings import FindingRow
 from simple_auction.ui.components.lot_form import LotForm
 from simple_auction.ui.components.lot_sidebar import LotSidebar, Selection
 from simple_auction.ui.components.research_panel import ResearchPanel
+from simple_auction.ui.flow_layout import FlowLayout
 from simple_auction.ui.import_dialog import ImportDialog
 from simple_auction.ui.network_poll import NetworkPoll
 from simple_auction.ui.output_page import OutputPage
@@ -95,6 +103,7 @@ class MainPage(QMainWindow):
         self.lot_no: int | None = None
         self._io_busy = False
         self._save_error: Exception | None = None
+        self._last_saved: dict[tuple[int, int], datetime] = {}
         self._catalogue_cache = catalogue.Cache()
         self._catalogue_lots: dict[int, list[Lot]] = {}
         self._phone_imports = []  # retain temporary images until a successful save
@@ -143,6 +152,7 @@ class MainPage(QMainWindow):
         content_layout.setSpacing(0)
         content_layout.addWidget(self._build_header())
         content_layout.addWidget(self.pages, 1)
+        content_layout.insertWidget(1, self._build_auction_toolbar())
         self.setCentralWidget(content)
         self.toast = Toast(content)
 
@@ -154,10 +164,19 @@ class MainPage(QMainWindow):
         self.sidebar.new_lot.connect(self.create_lot)
         self.sidebar.lot_selected.connect(self.open_lot)
         self.sidebar.export_auction.connect(self.export_auction)
+        self.sidebar.check_auction.connect(self.check_auction)
         self.sidebar.delete_requested.connect(self.delete_items)
+        self.form.findings.accept_requested.connect(
+            lambda index: self._resolve_finding(index, accept=True)
+        )
+        self.form.findings.dismiss_requested.connect(
+            lambda index: self._resolve_finding(index, accept=False)
+        )
         self.sidebar.import_requested.connect(self.import_auctions)
         self.form.changed.connect(lambda: self._autosave.start(AUTOSAVE_MS))
         self.form.save_now.connect(self.flush)
+        self.form.save_details_requested.connect(self.show_save_details)
+        self.form.history_requested.connect(self.open_version_history)
         self.form.export_requested.connect(self.export_current)
         self.form.new_auction_requested.connect(self.create_auction)
         self.form.new_lot_requested.connect(self._new_lot_in_current_auction)
@@ -168,8 +187,6 @@ class MainPage(QMainWindow):
         self.form.research_toggled.connect(self.research.setVisible)
         self.research.closed.connect(self._close_research)
         self.research.apply_requested.connect(self.form.apply_autofill)
-        self.research.packet_saved.connect(self._save_research_record)
-        self.form.evidence_requested.connect(self.open_evidence)
         self.form.phone_requested.connect(self.phone_intake)
         self.form.duplicates_requested.connect(self.review_duplicates)
         self.form.duplicate_requested.connect(self.duplicate_current)
@@ -221,7 +238,7 @@ class MainPage(QMainWindow):
         """App name and Catalogue/Shipping switch; status and Settings at right."""
         header = QWidget()
         header.setObjectName("workspaceHeader")
-        layout = QHBoxLayout(header)
+        layout = FlowLayout(header, spacing=10)
         layout.setContentsMargins(14, 8, 12, 8)
         layout.setSpacing(10)
         brand = QLabel()
@@ -233,7 +250,6 @@ class MainPage(QMainWindow):
         app_name = QLabel(strings.APP_TITLE)
         app_name.setObjectName("appName")
         layout.addWidget(app_name)
-        layout.addSpacing(18)
         segmented = QFrame()
         segmented.setObjectName("segmented")
         segments = QHBoxLayout(segmented)
@@ -257,7 +273,6 @@ class MainPage(QMainWindow):
         self.nav_shipping.clicked.connect(lambda: self.show_workspace(shipping=True))
         self.nav_output.clicked.connect(lambda: self.show_workspace(output=True))
         layout.addWidget(segmented)
-        layout.addStretch()
         self.update_button = QPushButton()
         self.update_button.setObjectName("link")
         self.update_button.setToolTip(strings.SOURCE_UPDATES_WAITING_TIP)
@@ -270,13 +285,11 @@ class MainPage(QMainWindow):
         self.started_chip.setToolTip(
             "Lots with meaningful saved information today. Photos alone do not count."
         )
-        layout.addWidget(self.started_chip)
         self.info_chip = QLabel()
         self.info_chip.setObjectName("chip")
         self.info_chip.setToolTip(
             "Lots with a title, a condition and identifying details (make, model or serial) today. Photos and research are not needed."
         )
-        layout.addWidget(self.info_chip)
         self.network_status = QLabel()
         self.network_status.setObjectName("chip")
         layout.addWidget(self.network_status)
@@ -284,12 +297,15 @@ class MainPage(QMainWindow):
         theme.set_icon(self.reload_shared_button, "refresh")
         self.reload_shared_button.clicked.connect(self.reload_shared)
         layout.addWidget(self.reload_shared_button)
-        self.spellcheck_button = QPushButton("Spell check auction…")
+        self.spellcheck_button = QPushButton("Spell check…")
         self.spellcheck_button.clicked.connect(self.spellcheck_auction)
-        layout.addWidget(self.spellcheck_button)
+        self.ai_check_button = QPushButton("AI check…")
+        self.ai_check_button.setToolTip(
+            "Check every lot of the open auction for mistakes with Gemini; not staff approval"
+        )
+        self.ai_check_button.clicked.connect(lambda: self.check_auction())
         tools = QPushButton("Tools")
         tools_menu = QMenu(tools)
-        tools_menu.addAction("Ready to publish — work queue…", self.open_work_queue)
         tools_menu.addAction("Back up / restore…", self.backup_restore)
         tools_menu.addAction("Recover deleted items…", self.recover_deleted)
         tools_menu.addAction("Consignor review sheets…", self.review_sheets)
@@ -300,6 +316,88 @@ class MainPage(QMainWindow):
         settings_button.clicked.connect(self.open_settings)
         layout.addWidget(settings_button)
         return header
+
+    def _build_auction_toolbar(self) -> QWidget:
+        """Auction-wide commands stay separate from app and individual lot actions."""
+        self.auction_toolbar = QWidget()
+        self.auction_toolbar.setObjectName("workspaceHeader")
+        layout = QVBoxLayout(self.auction_toolbar)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(6)
+        self.auction_summary = QLabel("Select a lot to work on an auction")
+        self.auction_summary.setWordWrap(True)
+        layout.addWidget(self.auction_summary)
+        actions = FlowLayout(spacing=8)
+        self.auction_import = QPushButton("Import lots…")
+        self.auction_import.clicked.connect(self.import_auctions)
+        self.spellcheck_button.setObjectName("primary")
+        self.spellcheck_button.setToolTip(
+            "Check every lot in this auction; review and save one correction at a time."
+        )
+        self.auction_export = QPushButton("Export auction…")
+        self.auction_export.clicked.connect(self.export_current)
+        self.catalogue_recovery = QPushButton("Recover deleted items…")
+        self.catalogue_recovery.clicked.connect(self.recover_deleted)
+        self.backup_button = QPushButton("Back up now…")
+        self.backup_button.clicked.connect(self.backup_restore)
+        for button in (
+            self.auction_import,
+            self.auction_export,
+            self.spellcheck_button,
+            self.ai_check_button,
+            self.catalogue_recovery,
+            self.backup_button,
+        ):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        # Activity counts are secondary; keep the global app bar small.
+        activity = FlowLayout(spacing=8)
+        for chip in (self.started_chip, self.info_chip):
+            activity.addWidget(chip)
+        self.backup_status = QLabel()
+        self.backup_status.setObjectName("fieldHint")
+        self.backup_status.setWordWrap(False)
+        activity.addWidget(self.backup_status)
+        layout.addLayout(activity)
+        self._refresh_backup_status()
+        self._update_auction_toolbar()
+        return self.auction_toolbar
+
+    def _refresh_backup_status(self) -> None:
+        from simple_auction.services import backup
+
+        value = backup.last_backup_status()
+        self.backup_status.setText(
+            f"Last full backup on this computer: {value.get('created_at', 'unknown time')}"
+            if value
+            else "No full backup recorded on this computer"
+        )
+        self.backup_status.setToolTip(
+            str(value.get("path", ""))
+            if value
+            else "Create a full backup on a separate disk; exports are not backups."
+        )
+
+    def _update_auction_toolbar(self) -> None:
+        active = self.auction_no is not None
+        for button in (
+            self.auction_export,
+            self.spellcheck_button,
+            self.ai_check_button,
+        ):
+            button.setEnabled(active)
+        if not active:
+            self.auction_summary.setText("Select a lot to work on an auction")
+            return
+        lots = list(self._catalogue_lots.get(self.auction_no, []))
+        if self.form.current_lot() is not None:
+            current = self.form.collect()
+            lots = [lot for lot in lots if lot.lot_number != current.lot_number] + [
+                current
+            ]
+        self.auction_summary.setText(
+            f"Auction {self.auction_no} · {strings.count(len(lots), 'lot')}"
+        )
 
     def show_workspace(self, *, shipping: bool = False, output: bool = False) -> None:
         """Switch between catalogue, shipping and output, saving what's open first."""
@@ -325,6 +423,7 @@ class MainPage(QMainWindow):
             self.output_page: self.nav_output,
         }
         buttons.get(current, self.nav_catalogue).setChecked(True)
+        self.auction_toolbar.setVisible(current is self.splitter)
 
     def _enter_workspace(self, target: QWidget) -> bool:
         if target is self.shipping:
@@ -456,6 +555,10 @@ class MainPage(QMainWindow):
                         excel.auction_path(folder, no),
                         lot_details.details_path(data_dir, no),
                     )
+                    for lot in auctions[no]:
+                        lot.photos = lot_photo_files(
+                            lot.lot_number, self._images_dir(no)
+                        )
                 except (catalogue.CatalogueReadError, OSError) as e:
                     auctions[no] = []
                     errors.append((no, e))
@@ -464,6 +567,7 @@ class MainPage(QMainWindow):
         auctions, errors = self._io(strings.IO_LOADING, load_all)
         self._catalogue_lots = auctions
         self.sidebar.populate(auctions)
+        self._show_findings(auctions)
         self._update_navigation()
         for no, error in errors:
             self._read_error(no, error)
@@ -531,6 +635,7 @@ class MainPage(QMainWindow):
         self.auction_no, self.lot_no = auction_no, lot.lot_number
         self.form.load(lot, auction_no)
         self._review_current()
+        self._show_saved_state()
         self._update_navigation()
 
     def _update_navigation(self) -> None:
@@ -558,6 +663,8 @@ class MainPage(QMainWindow):
         self._shared_base = None
         self.form.clear()
         self.research.reset(None)
+        self._save_error = None
+        self._update_auction_toolbar()
 
     def _close_research(self) -> None:
         self.research.hide()
@@ -572,16 +679,24 @@ class MainPage(QMainWindow):
     def flush(self) -> bool:
         """Save the open lot if it has edits. Returns False if saving failed."""
         if self._io_busy:
+            self._save_error = RuntimeError(
+                "Another operation is finishing. Your edits are still open; retry in a moment."
+            )
+            self.form.set_save_state(
+                "error", "Save waiting · another operation is finishing"
+            )
             self._autosave.start(AUTOSAVE_RETRY_MS)
             return False
         self._autosave.stop()
         if self.auction_no is None or not self.form.is_dirty():
             return True
         auction_no = self.auction_no
-        shown = self.form.collect()
         lot = self.form.collect_for_save()
+        shown = self.form.collect()
+        self._autosave.stop()
         path = self._path(auction_no)
         details, images = self._details(auction_no), self._images_dir(auction_no)
+        self.form.set_save_state("pending", strings.SAVING)
         try:
             photos, removed = self._io(
                 strings.IO_SAVING,
@@ -594,9 +709,10 @@ class MainPage(QMainWindow):
         except ExcelLockedError as e:
             self._save_error = e
             self.form.set_save_state(
-                "error", strings.SAVE_LOCKED_INLINE.format(file=path.name)
+                "error", f"Not saved · retrying automatically: can't write {path.name}"
             )
             self.form.save_state.setToolTip(str(e))
+            self._append_last_save()
             self._autosave.start(AUTOSAVE_RETRY_MS)
             return False
         except Exception as e:
@@ -609,8 +725,10 @@ class MainPage(QMainWindow):
                 "error", strings.SAVE_ERROR_INLINE.format(error=summary)
             )
             self.form.save_state.setToolTip(str(e))
+            self._append_last_save()
             return False
         self._save_error = None
+        self._last_saved[(auction_no, lot.lot_number)] = datetime.now(UTC).astimezone()
         self.form.save_state.setToolTip("")
         # Something may have changed the form while the save ran (e.g. a serial
         # lookup result); those edits aren't on disk yet, so keep them dirty.
@@ -619,8 +737,7 @@ class MainPage(QMainWindow):
             self.form.set_photos(photos)
         if unchanged:
             self.form.mark_saved()
-            if self.shared and self.client is not None and self.client.pending():
-                self.form.set_save_state("pending", strings.SAVED_OFFLINE)
+            self._show_saved_state()
         else:
             self._autosave.start(AUTOSAVE_MS)
         self.sidebar.update_lot(auction_no, lot)
@@ -634,6 +751,58 @@ class MainPage(QMainWindow):
         self._release_phone_imports()
         self._recycle(removed, images)
         return True
+
+    def _append_last_save(self) -> None:
+        last = self._last_saved.get((self.auction_no, self.lot_no))
+        suffix = (
+            f" · last saved at {last:%H:%M:%S}"
+            if last
+            else " · current edits remain open"
+        )
+        self.form.set_save_state("error", self.form.save_state.text() + suffix)
+
+    def _show_saved_state(self) -> None:
+        if self.form.is_dirty() or self.form.current_lot() is None:
+            return
+        pending = self.shared and self.client is not None and self.client.pending()
+        text = (
+            strings.SAVED_OFFLINE
+            if pending
+            else "Synced with host"
+            if self.shared
+            else "Saved on this computer"
+        )
+        last = self._last_saved.get((self.auction_no, self.lot_no))
+        if last:
+            text += f" · {last:%H:%M:%S}"
+        self.form.set_save_state("pending" if pending else "saved", text)
+
+    def show_save_details(self) -> None:
+        """An accessible, copyable explanation, not a hidden/truncated tooltip."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Save details")
+        dialog.resize(600, 360)
+        layout = QVBoxLayout(dialog)
+        message = QPlainTextEdit()
+        message.setReadOnly(True)
+        from simple_auction.__main__ import LOG_PATH
+
+        message.setPlainText(
+            f"Auction {self.auction_no}, lot {self.lot_no}\n\n"
+            f"{self._save_error or 'No save error is recorded.'}\n\n"
+            "Unsaved edits remain open in this app. Keep it open until saving succeeds. "
+            "For a workbook access error, close the workbook in Excel and check folder permissions. "
+            f"Then choose Retry. You can select and copy these details.\n\nLog: {LOG_PATH}"
+        )
+        layout.addWidget(message)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy = buttons.addButton("Copy details", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.clicked.connect(
+            lambda: QApplication.clipboard().setText(message.toPlainText())
+        )
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _save_warning(self) -> None:
         if isinstance(self._save_error, ExcelLockedError):
@@ -661,15 +830,35 @@ class MainPage(QMainWindow):
 
     def check_for_updates(self) -> None:
         if self._source_root is not None:
-            dialog = SourceUpdateDialog(self._source_root, self)
+            dialog = SourceUpdateDialog(
+                self._source_root, self, before_update=self._prepare_update
+            )
             dialog.restart_requested.connect(self._restart_after_update)
             dialog.exec()
         else:
-            UpdateDialog(self).exec()
+            UpdateDialog(self, before_update=self._prepare_update).exec()
+
+    def _prepare_update(self) -> bool:
+        """Do not change installed code until catalogue and shipping edits are safe."""
+        if self._io_busy or self.shipping.busy:
+            QMessageBox.warning(
+                self,
+                "Update postponed",
+                "Another operation is finishing. Your work is still open; "
+                "try the update again when it finishes.",
+            )
+            return False
+        return self.shipping.flush() and self._leave_lot()
 
     def _restart_after_update(self) -> None:
         """Close (saving the open lot) and start the updated code."""
         if not self.close():
+            QMessageBox.warning(
+                self,
+                "Restart postponed",
+                "The update is installed, but the app could not close safely. "
+                "Your edits are still open. Finish saving, then close and reopen the app.",
+            )
             return
         subprocess.Popen(
             source_update.restart_command(),
@@ -706,7 +895,7 @@ class MainPage(QMainWindow):
             )
             return
         if info is not None and info.is_newer:
-            UpdateDialog(self, info).exec()
+            UpdateDialog(self, info, before_update=self._prepare_update).exec()
 
     def _fix_saved_photos(self) -> None:
         """Bring photos saved earlier up to the ProxiBid standard, quietly."""
@@ -1539,12 +1728,20 @@ class MainPage(QMainWindow):
         if changed:
             auctions = {
                 int(a): [
-                    Lot(**{k: v for k, v in data.items() if k != "photos"})
+                    replace(
+                        network.validated_lot(
+                            {k: v for k, v in data.items() if k != "photos"}
+                        ),
+                        # Readiness needs photo presence, not downloaded image bytes.
+                        # As in _progress_catalogue, these hashes are metadata only.
+                        photos=[Path(digest) for digest in data["photos"]],
+                    )
                     for data in lots
                 ]
                 for a, lots in snapshot["auctions"].items()
             }
             self.sidebar.populate(auctions)
+            self._show_findings(auctions)
             self._catalogue_lots = auctions
             self._update_navigation()
             if self.auction_no is not None and self.lot_no is not None:
@@ -1649,6 +1846,7 @@ class MainPage(QMainWindow):
                 elif lot is not None:
                     self._shared_base = record
                     self.form.load(lot, self.auction_no)
+                    self._show_saved_state()
             elif (
                 self.form.is_dirty()
                 and worker.current_key == (self.auction_no, self.lot_no)
@@ -1658,6 +1856,8 @@ class MainPage(QMainWindow):
             if worker.shipping_key == self.shipping.path:
                 self.shipping.sync_snapshot(snapshot["shipping"], batch)
             self._offer_local_auctions(snapshot)
+            self._review_current()
+            self._show_saved_state()
         finally:
             worker.deleteLater()
 
@@ -1915,39 +2115,124 @@ class MainPage(QMainWindow):
                 "Unsaved edits preserved. Reconnect and save again."
             )
 
-    # -- evidence, publication and intake -----------------------------------
-
-    def _save_research_record(self, record: dict) -> None:
-        try:
-            self.form.add_research(record)
-        except ValueError as error:
-            QMessageBox.warning(self, "Research packet", str(error))
-            return
-        if self.flush():
-            self._status("Research answer saved to this lot's packet")
-        else:
-            self._save_warning()
+    # -- research, listing guidance and intake -------------------------------
 
     def _review_current(self) -> None:
-        lot = self.form.current_lot()
+        lot = self.form.collect() if self.form.current_lot() is not None else None
         matches = (
             dossier.duplicates(lot, self.auction_no, self._catalogue_lots)
             if lot is not None
             else []
         )
         self.form.set_duplicates(len(matches))
+        if lot is not None:
+            self.form.set_field_issues(dossier.listing_issues(lot))
+        self._update_auction_toolbar()
+        self._show_lot_findings()
 
-    def open_evidence(self) -> None:
-        from simple_auction.ui.dossier_dialog import DossierDialog
-
-        lot = self.form.current_lot()
-        if lot is None:
+    def _show_lot_findings(self) -> None:
+        """Show the open lot's open findings from its auction's saved check."""
+        card = self.form.findings
+        auction, number = self.auction_no, self.lot_no
+        if auction is None or number is None:
+            card.set_findings([])
             return
-        dialog = DossierDialog(lot, self)
-        if dialog.exec():
-            self.form.set_dossier(dialog.packet)
-            if not self.flush():
+        try:
+            entry = check_findings.load(self._findings_path(auction)).get(number)
+        except check_findings.FindingsFileError as e:
+            log.warning("%s", e)
+            card.set_findings([], str(e))
+            return
+        if entry is None or not entry.open():
+            card.set_findings([])
+            return
+        custom = self.config.custom_fields
+        lot = (
+            next(
+                (
+                    x
+                    for x in self._catalogue_lots.get(auction, [])
+                    if x.lot_number == number
+                ),
+                None,
+            )
+            or self.form.current_lot()
+        )
+        stale = lot is None or lot_check.fingerprint(lot, custom) != entry.fingerprint
+        card.set_findings(
+            [
+                FindingRow(
+                    index,
+                    finding.issue,
+                    not stale
+                    and check_findings.fix_key(finding.issue, custom) is not None,
+                )
+                for index, finding in enumerate(entry.findings)
+                if finding.status == check_findings.OPEN
+            ],
+            strings.FINDINGS_STALE if stale else "",
+        )
+
+    def _resolve_finding(self, index: int, *, accept: bool) -> None:
+        """Accept (save the suggested fix) or dismiss one finding of the open
+        lot; dismissing never changes the lot."""
+        auction, number = self.auction_no, self.lot_no
+        if auction is None or number is None:
+            return
+        store = self._findings_path(auction)
+        try:
+            saved = check_findings.load(store)
+        except check_findings.FindingsFileError as e:
+            QMessageBox.warning(self, "AI check", str(e))
+            return
+        entry = saved.get(number)
+        if (
+            entry is None
+            or not 0 <= index < len(entry.findings)
+            or entry.findings[index].status != check_findings.OPEN
+        ):
+            self._show_lot_findings()
+            return
+        fingerprint = None
+        if accept:
+            if not self.flush():  # the fix is saved over the lot as stored
                 self._save_warning()
+                return
+            custom = self.config.custom_fields
+            try:
+                client = self._client() if self.shared else None
+                lots = self._lots(auction)
+                lot = next((x for x in lots if x.lot_number == number), None)
+                if (
+                    lot is None
+                    or lot_check.fingerprint(lot, custom) != entry.fingerprint
+                ):
+                    raise ValueError(strings.FINDINGS_STALE)
+                apply_fix = self._fix_applier(auction, client, {}, lots)
+                fixed = apply_fix(lot, entry.findings[index].issue)
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                network.NetworkError,
+                ExcelLockedError,
+                catalogue.CatalogueReadError,
+            ) as e:
+                log.warning("Accepting a fix for lot %s failed: %s", number, e)
+                QMessageBox.warning(self, "AI check", str(e) or type(e).__name__)
+                return
+            fingerprint = lot_check.fingerprint(fixed, custom)
+        status = check_findings.ACCEPTED if accept else check_findings.DISMISSED
+        check_findings.resolve(entry, index, status, fingerprint)
+        try:
+            check_findings.save(store, saved)
+        except OSError as e:
+            QMessageBox.warning(
+                self, "AI check", f"The findings couldn't be saved: {e}"
+            )
+            return
+        self._show_findings({auction: self._catalogue_lots.get(auction, [])})
+        self._show_lot_findings()
 
     def _workflow_catalogue(self) -> dict[int, list[Lot]]:
         """Read the source of truth, including photos, for review/export."""
@@ -1994,32 +2279,71 @@ class MainPage(QMainWindow):
             QMessageBox.warning(self, "Spell check", str(error))
             return
         records = {}
-
+        load_lots = self._review_loader(auction, client, records)
         checker = install_spellcheck(QApplication.instance()).checker
 
         def load():
-            if client is not None:
-                snapshot = client.snapshot()
-                records.update(
-                    {
-                        record["lot_number"]: record
-                        for record in snapshot["auctions"].get(str(auction), [])
-                    }
-                )
-                lots = [client.materialize(record) for record in records.values()]
-            else:
-                lots = auction_spelling.load_local(
-                    self._path(auction),
-                    self._details(auction),
-                    self._images_dir(auction),
-                )
-            return lots, auction_spelling.Review(lots, checker)
+            lots = load_lots()
+            return lots, auction_spelling.Review(
+                lots,
+                checker,
+                title_fields=self.config.title_fields,
+                desc_fields=self.config.desc_fields,
+                custom_fields=self.config.custom_fields,
+            )
 
         try:
             lots, review = self._io("Preparing auction spell check…", load)
         except (OSError, ValueError, network.NetworkError) as error:
             QMessageBox.warning(self, "Spell check", str(error))
             return
+        save = self._review_saver(
+            auction,
+            client,
+            records,
+            lots,
+            "spell check",
+            "Saving spelling replacement…",
+        )
+        AuctionSpellcheckDialog(auction, review, save, self).exec()
+
+    def _review_loader(self, auction: int, client, records: dict):
+        """Load an auction's lots, with photos, for a review that saves edits
+        one lot at a time; shared lots also fill `records` for saving."""
+        from simple_auction.services import auction_spelling
+
+        def load() -> list[Lot]:
+            if client is None:
+                return auction_spelling.load_local(
+                    self._path(auction),
+                    self._details(auction),
+                    self._images_dir(auction),
+                )
+            snapshot = client.snapshot()
+            records.clear()
+            records.update(
+                {
+                    record["lot_number"]: record
+                    for record in snapshot["auctions"].get(str(auction), [])
+                }
+            )
+            return [client.materialize(record) for record in records.values()]
+
+        return load
+
+    def _review_saver(
+        self,
+        auction: int,
+        client,
+        records: dict,
+        lots: list[Lot],
+        name: str,
+        label: str,
+    ):
+        """save(expected, updated) -> the committed lot, for review dialogs:
+        refuses a lot changed since `expected` and keeps the open form, the
+        sidebar and the catalogue in step."""
+        from simple_auction.services import auction_spelling
 
         def save(expected, updated):
             if (self.auction_no, self.lot_no) == (
@@ -2027,7 +2351,7 @@ class MainPage(QMainWindow):
                 updated.lot_number,
             ) and self.form.is_dirty():
                 raise ValueError(
-                    "The open lot has new edits. Close spell check and save them first."
+                    f"The open lot has new edits. Close {name} and save them first."
                 )
 
             def commit():
@@ -2046,7 +2370,7 @@ class MainPage(QMainWindow):
                     updated,
                 )
 
-            committed, removed = self._io("Saving spelling replacement…", commit)
+            committed, removed = self._io(label, commit)
             self._recycle(removed, self._images_dir(auction))
             self.sidebar.update_lot(auction, committed)
             self._catalogue_lots[auction] = [
@@ -2063,29 +2387,123 @@ class MainPage(QMainWindow):
             self._track_progress(auction, committed)
             return committed
 
-        AuctionSpellcheckDialog(auction, review, save, self).exec()
+        return save
 
-    def open_work_queue(self) -> None:
-        from simple_auction.ui.workflow_dialogs import WorkQueueDialog
+    def _findings_path(self, auction: int):
+        return check_findings.findings_path(self.config.data_dir, auction)
 
+    def _show_findings(self, auctions: dict[int, list[Lot]]) -> None:
+        """Mark sidebar lots with open findings from each auction's saved
+        AI check (findings of deleted lots are ignored)."""
+        for auction, lots in auctions.items():
+            try:
+                saved = check_findings.load(self._findings_path(auction))
+            except check_findings.FindingsFileError as e:
+                log.warning("%s", e)
+                continue
+            numbers = {lot.lot_number for lot in lots}
+            self.sidebar.set_findings(
+                auction,
+                {
+                    number: [
+                        f"{f.issue.field}: {f.issue.problem}" for f in entry.open()
+                    ]
+                    for number, entry in saved.items()
+                    if number in numbers
+                },
+            )
+
+    def _fix_applier(self, auction: int, client, records: dict, lots: list[Lot]):
+        """apply_fix(lot, issue) -> the saved lot: writes an accepted AI check
+        fix, refusing a lot changed (or deleted) since `lot` was checked."""
+        custom = self.config.custom_fields
+        load_lots = self._review_loader(auction, client, records)
+        save = self._review_saver(
+            auction, client, records, lots, "the AI check", "Saving AI check fix…"
+        )
+
+        def apply_fix(lot: Lot, issue: lot_check.Issue) -> Lot:
+            current = next(
+                (
+                    x
+                    for x in self._io("Loading lot…", load_lots)
+                    if x.lot_number == lot.lot_number
+                ),
+                None,
+            )
+            if current is None or lot_check.fingerprint(
+                current, custom
+            ) != lot_check.fingerprint(lot, custom):
+                raise ValueError(
+                    f"Lot {lot.lot_number} changed or was deleted since the check. "
+                    "Check again before accepting its fixes."
+                )
+            updated = check_findings.apply_fix(
+                current,
+                issue,
+                self.config.title_fields,
+                self.config.desc_fields,
+                custom,
+            )
+            return save(current, updated)
+
+        return apply_fix
+
+    def check_auction(self, auction: int | None = None) -> None:
+        """Check every lot of an auction (the open one by default) with Gemini.
+
+        The latest findings are kept per auction beside its details file;
+        an accepted fix is saved like a spell check replacement."""
+        from simple_auction.ui.auction_check_dialog import AuctionCheckDialog
+
+        if auction is None:
+            auction = self.auction_no
+        if auction is None:
+            QMessageBox.information(
+                self, "AI check", "Open a lot in the auction to check first."
+            )
+            return
         if not self._leave_lot():
             return
+        store = self._findings_path(auction)
         try:
-            auctions = self._workflow_catalogue()
-        except (OSError, ValueError, network.NetworkError) as error:
-            QMessageBox.warning(self, "Work queue", str(error))
+            client = self._client() if self.shared else None
+            lots = self._lots(auction)
+            findings = check_findings.load(store)
+        except (
+            OSError,
+            ValueError,
+            network.NetworkError,
+            catalogue.CatalogueReadError,
+        ) as error:
+            QMessageBox.warning(self, "AI check", str(error))
             return
-        self._catalogue_lots = auctions
-        dialog = WorkQueueDialog(auctions, self)
-        if dialog.exec() and dialog.target:
-            auction, number, target = dialog.target
-            self.show_workspace(shipping=False)
-            if self.pages.currentWidget() is not self.splitter:
-                return
-            self.open_lot(auction, number)
-            if (self.auction_no, self.lot_no) == (auction, number):
-                self.sidebar.select(auction, number)
-                self.form.focus_issue(target)
+        custom = self.config.custom_fields
+        apply_fix = self._fix_applier(auction, client, {}, lots)
+
+        dialog = AuctionCheckDialog(
+            auction,
+            lots,
+            custom,
+            self,
+            findings=findings,
+            store=store,
+            apply_fix=apply_fix,
+        )
+        dialog.exec()
+        target = dialog.target
+        dialog.deleteLater()
+        # The sidebar marks lots left with open findings (or clears them).
+        self._show_findings({auction: dialog.lots})
+        self._show_lot_findings()
+        if target is None:
+            return
+        self.show_workspace(shipping=False)
+        if self.pages.currentWidget() is not self.splitter:
+            return
+        self.open_lot(auction, target)
+        if (self.auction_no, self.lot_no) == (auction, target):
+            self.sidebar.select(auction, target)
 
     def review_duplicates(self) -> None:
         from simple_auction.ui.workflow_dialogs import DuplicateDialog
@@ -2165,6 +2583,7 @@ class MainPage(QMainWindow):
             self.config, database=database, remote_client=remote, parent=self
         )
         dialog.exec()
+        self._refresh_backup_status()
         if dialog.activation_requested:
             # Settings now point at the isolated restored copy. Do not allow
             # further edits to the old catalogue in this process.
@@ -2210,3 +2629,17 @@ class MainPage(QMainWindow):
         dialog.exec()
         self.refresh()
         self._update_counts()
+
+    def open_version_history(self) -> None:
+        from simple_auction.ui.recovery_dialog import RecoveryDialog
+
+        if self.auction_no is None or self.lot_no is None or not self._leave_lot():
+            return
+        dialog = RecoveryDialog(
+            self.config,
+            self._client() if self.shared else None,
+            self,
+            auction=self.auction_no,
+            lot_number=self.lot_no,
+        )
+        dialog.exec()

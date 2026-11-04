@@ -14,6 +14,8 @@ _DEFAULTS = {
     "barrel_length": "",
     "caliber": "",
     "gun_type": "",
+    "choke_size": "",
+    "choke_type": "",
     "ca_legality": "N/A",
     "c_and_r": False,
     "title_fields": None,

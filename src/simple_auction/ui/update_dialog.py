@@ -6,6 +6,7 @@ import logging
 import platform
 import subprocess
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, Qt, QThread, Signal
@@ -89,8 +90,8 @@ class UpdateDownloadThread(QThread):
                 ),
             )
             self.downloadComplete.emit(success, str(self._dest_path), self._system)
-        except (OSError, RuntimeError, ValueError) as exc:
-            _LOG.error("Update download thread error: %s", exc)
+        except Exception:  # noqa: BLE001 - always release the modal progress window
+            _LOG.exception("Update download thread failed")
             self.downloadComplete.emit(False, str(self._dest_path), self._system)
 
 
@@ -98,7 +99,11 @@ class UpdateDialog(QDialog):
     """Shows whether an update is available and installs it."""
 
     def __init__(
-        self, parent: QWidget | None = None, update_info: UpdateInfo | None = None
+        self,
+        parent: QWidget | None = None,
+        update_info: UpdateInfo | None = None,
+        *,
+        before_update: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.UPDATES_TITLE)
@@ -107,6 +112,7 @@ class UpdateDialog(QDialog):
         self.setModal(True)
 
         self._update_info = update_info
+        self._before_update = before_update
         self._check_thread: UpdateCheckThread | None = None
         self._download_thread: UpdateDownloadThread | None = None
         self._download_progress: QProgressDialog | None = None
@@ -271,6 +277,8 @@ class UpdateDialog(QDialog):
             return
 
         if system == "Windows" and can_install_update_windows():
+            if self._before_update is not None and not self._before_update():
+                return
             if launch_windows_installer(download_path):
                 # The installer closes this app, replaces it and offers to relaunch.
                 self.accept()

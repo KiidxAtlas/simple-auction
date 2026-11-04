@@ -35,6 +35,8 @@ SYNONYMS: dict[str, list[str]] = {
     "model": ["model"],
     "title": ["title", "name", "item", "lot title", "headline"],
     "desc": ["desc", "description", "details", "notes", "lot description"],
+    "choke_size": ["choke size", "choke", "chokes"],
+    "choke_type": ["choke type", "choke system"],
 }
 
 FIELD_ORDER = list(SYNONYMS)
@@ -296,6 +298,8 @@ def build_lots(
                 model=cell(row, "model"),
                 caliber=cell(row, "caliber"),
                 gun_type=cell(row, "gun_type"),
+                choke_size=cell(row, "choke_size"),
+                choke_type=cell(row, "choke_type"),
             )
         )
     return lots

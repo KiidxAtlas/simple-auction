@@ -163,17 +163,15 @@ class Pipeline:
 
 
 def pipeline(auctions: dict[int, list[Lot]]) -> Pipeline:
+    """Catalogue completeness: a lot is complete when its listing details and
+    photos are in. Review, approval and duplicate checks are not counted here."""
     progress, blockers = [], Counter()
     for number, lots in sorted(auctions.items()):
         ready = 0
         for lot in lots:
-            duplicate = bool(dossier.duplicates(lot, number, auctions))
-            try:
-                found = {label for label, _target in dossier.issues(lot, duplicate)}
-            except ValueError, TypeError:
-                found = {"Damaged research packet"}
+            found = dossier.listing_issues(lot)
             if found:
-                blockers.update(found)
+                blockers.update(label for label, _target in found)
             else:
                 ready += 1
         progress.append(AuctionProgress(number, len(lots), ready))

@@ -22,6 +22,9 @@ class Lot:
     barrel_length: str = ""
     caliber: str = ""
     gun_type: str = ""  # Rifle, Shotgun, Handgun (or anything typed)
+    # Shotguns only (see title_layout.is_shotgun_type); kept when the Type changes.
+    choke_size: str = ""
+    choke_type: str = ""
     ca_legality: str = "N/A"
     # Curio & Relic eligible (written into the title as "C&R").
     c_and_r: bool = False

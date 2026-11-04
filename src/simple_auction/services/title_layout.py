@@ -25,6 +25,8 @@ FIELD_LABELS = {
     "c_and_r": "C&R eligible",
     "year": "Year",
     "barrel_length": "Barrel length",
+    "choke_size": "Choke size",
+    "choke_type": "Choke type",
     "owner": "Owner",
     "book_no": "Book number",
 }
@@ -46,13 +48,31 @@ LEGACY_DEFAULT_FIELDS = ("make", "model", "serial", "title", "condition")
 PREVIOUS_DEFAULT_FIELDS = DEFAULT_FIELDS[:-1]  # before C&R was added
 # Optional configured condition notes are added at the end separately
 # (see listing.condition_desc), so condition isn't one of these fields.
-DEFAULT_DESC_FIELDS = ("caliber", "gun_type", "barrel_length")
-# The earlier built-in default; a saved layout that's exactly this is
-# upgraded to DEFAULT_DESC_FIELDS (see Config).
+# Earlier built-in defaults; a saved description layout that's exactly one of
+# these is upgraded to DEFAULT_DESC_FIELDS (see Config), unless it was saved
+# by a version that writes the desc_fields_configurable marker.
 PREVIOUS_DEFAULT_DESC_FIELDS = ("make", "model", "caliber", "gun_type")
+PRE_CHOKE_DEFAULT_DESC_FIELDS = ("caliber", "gun_type", "barrel_length")
+DEFAULT_DESC_FIELDS = (
+    "caliber",
+    "gun_type",
+    "barrel_length",
+    "choke_size",
+    "choke_type",
+)
+# Shotgun-only fields; blank for other Types so hidden values stay out of text.
+SHOTGUN_ONLY_FIELDS = frozenset({"choke_size", "choke_type"})
 DESC_EXCLUDED = frozenset({"title", "condition"})
 CA_LEGALITY = ("N/A", "Legal for CA", "Not CA legal")
 GUN_TYPES = ("Rifle", "Shotgun", "Handgun")
+
+
+def is_shotgun_type(gun_type: str) -> bool:
+    """Whether a Type names a shotgun, typed variants included ("Pump Shotgun").
+    Only the Type decides, so a gauge in Caliber alone doesn't mark one."""
+    return "shotgun" in gun_type.casefold()
+
+
 CUSTOM_PREFIX = "custom:"
 _CUSTOM_ID = re.compile(r"[a-z0-9]{1,32}")
 MAX_CUSTOM_TEXT = 200
@@ -183,9 +203,11 @@ def prefixes(custom: list[CustomField]) -> dict[str, str]:
 
 def field_text(lot: Lot, key: str) -> str:
     """A field's plain value (empty for N/A CA legality, a lot that isn't
-    C&R eligible, or unknown fields)."""
+    C&R eligible, shotgun-only fields on a non-shotgun Type, or unknown fields)."""
     if is_custom_key(key):
         return lot.custom.get(key[len(CUSTOM_PREFIX) :], "").strip()
+    if key in SHOTGUN_ONLY_FIELDS and not is_shotgun_type(lot.gun_type or ""):
+        return ""
     value = getattr(lot, key, None)
     if key == "c_and_r":
         return "Yes" if value is True else ""
@@ -240,6 +262,29 @@ def update_desc(
     rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
     head = "\n".join(lines)
     return "\n\n".join(part for part in (head, rest) if part)
+
+
+def update_desc_fields(
+    text: str,
+    old_lines: dict[str, str],
+    new_lines: dict[str, str],
+    new_labels: dict[str, str],
+) -> str:
+    """`text` with its intact generated field lines brought up to `new_lines`.
+
+    `old_lines` maps field keys to the line last generated for them ("Make: Colt");
+    `new_lines` is what they should be now, and `new_labels` the label of each
+    key in `new_lines`. A line the user has edited or removed is left alone, and
+    a field with no line yet gets one unless the label already appears.
+    """
+    present = set(text.splitlines())
+    lines = [
+        line
+        for key, line in new_lines.items()
+        if old_lines.get(key) in present
+        or (key not in old_lines and not has_desc_line(text, new_labels[key]))
+    ]
+    return update_desc(text, [], lines, replace_exact=list(old_lines.values()))
 
 
 # How titles are written, matching auction listings like
@@ -305,19 +350,76 @@ def _strip(
 
     def parts(key: str) -> tuple[str, ...]:
         current = _value(lot, key, prefix_for, legacy)
-        if key == "c_and_r" and current:
-            # Match the longer previous wording first, including before Title.
+        if not current:
+            return ()
+        if key == "c_and_r":
             return "C&R ELIGIBLE", current
-        if key == "ca_legality" and not legacy:
-            return current, PREVIOUS_CA_TITLE_TEXT.get(lot.ca_legality, "")
+        if not legacy:
+            if key == "serial":
+                return current, _value(lot, key, prefix_for, True)
+            if key == "condition":
+                return current, f"- {field_text(lot, key)}"
+            if key == "ca_legality":
+                return current, PREVIOUS_CA_TITLE_TEXT.get(lot.ca_legality, "")
         return (current,)
 
-    for key in layout[:pivot]:
-        for part in parts(key):
-            if part and _starts(rest, part):
-                rest = rest[len(part) :].strip()
-                found.add(key)
+    def strip_side(text: str, keys: list[str], *, end: bool = False) -> str:
+        """Read generated edges, never search through the user's middle text.
+
+        Repeated labelled parts and multi-field blocks are recognisable copies.
+        A lone repeated bare value is ambiguous (e.g. Make=Colt, 'Colt collection'
+        as manual text), so leave it alone. Different fields may share a value.
+        """
+        variants = {key: parts(key) for key in keys}
+        marked = {
+            key
+            for key in keys
+            if key in {"serial", "condition", "ca_legality", "c_and_r", "barrel_length"}
+            or (is_custom_key(key) and prefix_for.get(key, ""))
+        }
+        matches = _ends if end else _starts
+
+        def take(value: str, part: str) -> str:
+            return (value[: -len(part)] if end else value[len(part) :]).strip()
+
+        first = True
+        while text:
+            candidate = text
+            seen = set()
+            for key in keys:
+                for part in variants[key]:
+                    if part and matches(candidate, part):
+                        candidate = take(candidate, part)
+                        seen.add(key)
+                        # Do not swallow another field with the same wording.
+                        shared = any(
+                            part.casefold() == other.casefold()
+                            for other_key in keys
+                            if other_key != key
+                            for other in variants[other_key]
+                        )
+                        if key in marked and not shared:
+                            while True:
+                                duplicate = next(
+                                    (
+                                        p
+                                        for p in variants[key]
+                                        if p and matches(candidate, p)
+                                    ),
+                                    None,
+                                )
+                                if duplicate is None:
+                                    break
+                                candidate = take(candidate, duplicate)
+                        break
+            if not seen or (not first and len(seen) == 1 and not seen & marked):
                 break
+            text = candidate
+            found.update(seen)
+            first = False
+        return text
+
+    rest = strip_side(rest, layout[:pivot])
     tail = layout[pivot + 1 :]
     if legacy:
         # Older titles ended " - <suffix>", written as a whole.
@@ -330,12 +432,7 @@ def _strip(
             rest = rest[: -len(suffix) - 3].strip()
             found |= set(values)
         return rest, found
-    for key in reversed(tail):
-        for part in parts(key):
-            if part and _ends(rest, part):
-                rest = rest[: -len(part)].strip()
-                found.add(key)
-                break
+    rest = strip_side(rest, list(reversed(tail)), end=True)
     return rest, found
 
 
@@ -376,6 +473,21 @@ def update_title(
         if found and (best is None or len(stripped) < len(best[0])):
             best = (stripped, found, old_layout)
     rest, found, old_layout = best if best is not None else (rest, set(), layout)
+
+    # A newly filled/enabled field may already be present at its generated edge
+    # (for example after research or a pasted title). Adopt that copy instead of
+    # inserting another one. Never reinterpret unchanged, deliberately deleted
+    # fields, or consume manual wording after a recognised old value.
+    adopt = [
+        key
+        for key in fields
+        if key == "title"
+        or (
+            key not in found
+            and (key not in old_layout or field_text(old, key) != field_text(new, key))
+        )
+    ]
+    rest, _ = _strip(rest, new, adopt, prefix_for, False)
 
     def kept(key: str) -> str:
         """A part's new text, unless the user deleted it and it's unchanged."""

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QApplication
 from simple_auction.services import catalogue
 from simple_auction.services.config import Config
 from simple_auction.services.listing import title_case_name
-from simple_auction.ui import main_page
+from simple_auction.ui import main_page, theme
 
 
 @pytest.fixture(scope="module")
@@ -128,7 +128,7 @@ def test_explicit_condition_selection_restores_deleted_wording(window, condition
     form.title.setText("Remington My own title")
     form.desc.setPlainText("Only my own description.")
     form.title.editingFinished.emit()
-    assert form.title.text() == "Remington My own title"
+    assert form.title.text() == "Remington My Own Title"
     assert form.desc.toPlainText() == "Only my own description."
     index = form.condition.findText(condition)
     form.condition.setCurrentIndex(index)
@@ -137,7 +137,7 @@ def test_explicit_condition_selection_restores_deleted_wording(window, condition
     expected_desc = f"Condition: {condition}."
     assert expected_title in form.title.text()
     assert expected_desc in form.desc.toPlainText()
-    assert "My own title" in form.title.text()
+    assert "My Own Title" in form.title.text()
     assert "Only my own description." in form.desc.toPlainText()
     form.condition.activated.emit(index)
     assert form.title.text().count(expected_title) == 1
@@ -186,7 +186,7 @@ def test_live_preview_preserves_manual_description(window):
     assert form.desc.toPlainText() == "My own notes."
 
 
-def test_title_above_condition_and_serial_is_red(window):
+def test_serial_text_follows_the_theme_instead_of_a_fixed_red(window):
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QColor, QPalette
 
@@ -196,7 +196,16 @@ def test_title_above_condition_and_serial_is_red(window):
     title_y = form.title.mapTo(form, QPoint()).y()
     assert title_y < form.condition.mapTo(form, QPoint()).y()
     assert title_y < form.ca_legality.mapTo(form, QPoint()).y()
-    assert form.serial.palette().color(QPalette.ColorRole.Text) == QColor("#ff0000")
+    app = QApplication.instance()
+    try:
+        for dark in (False, True):
+            theme.apply(app, dark_mode=dark)
+            QApplication.processEvents()
+            text = form.serial.palette().color(QPalette.ColorRole.Text)
+            assert text != QColor("#ff0000")
+            assert text == QColor(theme.colors().text)
+    finally:
+        theme.apply(app, dark_mode=False)
 
 
 def test_live_field_clearing_preserves_handwritten_text_through_reopen(window):
@@ -216,6 +225,217 @@ def test_live_field_clearing_preserves_handwritten_text_through_reopen(window):
     auction, number = window.auction_no, window.lot_no
     window.create_lot(auction)
     window.open_lot(auction, number)
-    assert "Hand inspected" in form.title.text()
+    assert "Hand Inspected" in form.title.text()
     assert "Make: Colt (verified by owner)" in form.desc.toPlainText()
     assert "Keep these inspection notes." in form.desc.toPlainText()
+
+
+@pytest.mark.parametrize("font_size", ["medium", "large"])
+def test_narrow_lot_header_wraps_instead_of_forcing_horizontal_scroll(
+    window, font_size
+):
+    from simple_auction.ui import theme as ui_theme
+
+    app = QApplication.instance()
+    ui_theme.apply(app, dark_mode=False, font_size=font_size)
+    try:
+        window.resize(420, 760)
+        window.show()
+        QApplication.processEvents()
+        form = window.form
+        # The header must not require a width wider than the narrow window.
+        assert form.save_state.isVisibleTo(form)
+        assert form.minimumSizeHint().width() <= window.width()
+    finally:
+        ui_theme.apply(app, dark_mode=False)
+
+
+def _choose_condition(window, name):
+    form = window.form
+    index = form.condition.findText(name)
+    form.condition.setCurrentIndex(index)
+    form.condition.activated.emit(index)
+    assert window.flush()
+    auction, number = window.auction_no, window.lot_no
+    window.create_lot(auction)
+    window.open_lot(auction, number)
+    assert form.condition.currentText() == name
+
+
+def test_switching_to_an_empty_note_condition_removes_only_the_generated_line(window):
+    from simple_auction.services.conditions import ConditionOption
+
+    form = window.form
+    form.set_conditions(
+        [ConditionOption("Good", "Working, light wear."), ConditionOption("As Is", "")]
+    )
+    form.make.setText("Remington")
+    form.condition.setCurrentText("Good")
+    form._apply_title_fields()
+    manual = "Condition: Good. Personally inspected by owner."
+    form.desc.setPlainText(form.desc.toPlainText() + "\n\n" + manual)
+    assert window.flush()
+    auction = window.auction_no
+
+    for _ in range(3):
+        _choose_condition(window, "As Is")
+        desc = form.desc.toPlainText()
+        assert "Working, light wear." not in desc
+        assert "Condition: As Is" not in desc
+        assert desc.count(manual) == 1
+        assert form.title.text().count("Good Condition") == 0
+
+    saved = catalogue.load(window._path(auction), window._details(auction))[0]
+    assert saved.desc.count(manual) == 1
+    assert "Working, light wear." not in saved.desc
+    assert "Good Condition" not in saved.title
+
+
+def test_switching_back_after_empty_note_does_not_merge_manual_condition_line(window):
+    from simple_auction.services.conditions import ConditionOption
+
+    form = window.form
+    form.set_conditions(
+        [ConditionOption("Good", "Working, light wear."), ConditionOption("As Is", "")]
+    )
+    form.make.setText("Remington")
+    form.condition.setCurrentText("Good")
+    form._apply_title_fields()
+    manual = "Condition: Good. Personally inspected by owner."
+    form.desc.setPlainText(form.desc.toPlainText() + "\n\n" + manual)
+    assert window.flush()
+    _choose_condition(window, "As Is")
+    _choose_condition(window, "Good")
+    assert form.desc.toPlainText().count(manual) == 1
+
+
+def test_repeated_good_as_is_cycles_keep_manual_and_generated_text_once(window):
+    from simple_auction.services.conditions import ConditionOption
+
+    form = window.form
+    good_note = "Working, light wear."
+    form.set_conditions(
+        [ConditionOption("Good", good_note), ConditionOption("As Is", "")]
+    )
+    form.make.setText("Remington")
+    form.condition.setCurrentText("Good")
+    form._apply_title_fields()
+    manual = "Condition: Good. Personally inspected by owner."
+    form.desc.setPlainText(form.desc.toPlainText() + "\n\n" + manual)
+    assert window.flush()
+    for name in ["As Is", "Good", "As Is", "Good", "As Is", "Good"]:
+        _choose_condition(window, name)
+        desc = form.desc.toPlainText()
+        assert desc.count(manual) == 1
+        assert desc.count(good_note) == (1 if name == "Good" else 0)
+        assert "Make: Remington" in desc
+        assert desc.count("Condition:") == (2 if name == "Good" else 1)
+
+    saved = catalogue.load(
+        window._path(window.auction_no), window._details(window.auction_no)
+    )[0]
+    assert saved.desc.count(manual) == 1
+    assert saved.desc.count(good_note) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "typed", "expected"),
+    [
+        ("make", "smith & wesson", "Smith & Wesson"),
+        ("owner", "john o'neil", "John O'neil"),
+        ("caliber", "12 gauge magnum", "12 Gauge Magnum"),
+        ("choke_size", "full", "Full"),
+        ("choke_type", "improved cylinder", "Improved Cylinder"),
+    ],
+)
+def test_lower_case_fields_capitalize_when_finished(window, field, typed, expected):
+    widget = getattr(window.form, field)
+    widget.setText(typed)
+    widget.editingFinished.emit()
+    assert widget.text() == expected
+
+
+def test_autosave_capitalizes_names_and_title_without_focus_loss(window):
+    form = window.form
+    auction = window.auction_no
+    form.make.setText("McMillan")
+    form.model.setText("AR-15")
+    form.caliber.setText(".45 ACP")
+    form.owner.setText("lee's estate")
+    form.serial.setText("ab12c")
+    form.barrel_length.setText("18.5in")
+    form.title.setText("nice old gun ab12c")
+    paragraph = 'Barrel: 18" octagon.\n\nkeep this note as typed.'
+    form.desc.setPlainText(paragraph)
+    # No editingFinished here: autosave alone must normalize the saved values.
+    assert window.flush()
+    saved = catalogue.load(window._path(auction), window._details(auction))[0]
+    assert (saved.make, saved.model, saved.caliber) == ("McMillan", "AR-15", ".45 ACP")
+    assert saved.owner == "Lee's Estate"
+    assert saved.serial == "ab12c"
+    assert "Nice Old Gun ab12c" in saved.title
+    assert saved.barrel_length == "18.5in"
+    assert "keep this note as typed." in saved.desc
+    assert 'Barrel: 18" octagon.' in saved.desc
+    assert "Make: McMillan" in saved.desc
+    # Visible widgets show the same values that were written.
+    assert form.owner.text() == saved.owner
+    assert form.title.text() == saved.title
+    assert form.desc.toPlainText() == saved.desc
+    assert not form.is_dirty()
+    # A second save with no edits changes nothing.
+    assert window.flush()
+    assert catalogue.load(window._path(auction), window._details(auction))[0] == saved
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("sig sauer ", "Sig Sauer "), ("sig sauer", "Sig Sauer")],
+)
+def test_name_formatting_without_strip_keeps_trailing_space(value, expected):
+    assert title_case_name(value, strip=False) == expected
+    assert title_case_name(value) == expected.rstrip()
+
+
+@pytest.mark.parametrize(
+    ("field", "typed", "expected"),
+    [
+        ("make", "sig sauer", "Sig Sauer"),
+        ("model", "p320", "P320"),
+        ("owner", "lee's estate", "Lee's Estate"),
+        ("title", "nice old gun", "Nice Old Gun"),
+    ],
+)
+def test_trailing_space_typed_while_focused_survives_flush(
+    window, field, typed, expected
+):
+    window.show()
+    QApplication.processEvents()
+    form = window.form
+    widget = getattr(form, field)
+    widget.setFocus()
+    QApplication.processEvents()
+    # Lowercase text plus a trailing space, then an autosave while still focused.
+    QTest.keyClicks(widget, typed + " ")
+    assert window.flush()
+    assert widget.hasFocus()
+    # The visible text keeps its trailing space and the word-initial casing.
+    assert widget.text().endswith(" ")
+    assert widget.text().strip() == expected
+    # The next typed word must not join onto the previous one.
+    QTest.keyClicks(widget, "extra")
+    assert widget.text().strip() == expected + " extra"
+    assert window.flush()
+    saved = catalogue.load(
+        window._path(window.auction_no), window._details(window.auction_no)
+    )[0]
+    if field != "title":
+        assert getattr(saved, field) == f"{expected} Extra"
+    assert saved.title == saved.title.strip()
+    if field == "title":
+        assert saved.title == expected + " Extra"
+    assert window.flush()
+    again = catalogue.load(
+        window._path(window.auction_no), window._details(window.auction_no)
+    )[0]
+    assert again == saved

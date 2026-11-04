@@ -21,6 +21,7 @@ from simple_auction.services.title_layout import (
     DEFAULT_DESC_FIELDS,
     DEFAULT_FIELDS,
     LEGACY_DEFAULT_FIELDS,
+    PRE_CHOKE_DEFAULT_DESC_FIELDS,
     PREVIOUS_DEFAULT_DESC_FIELDS,
     PREVIOUS_DEFAULT_FIELDS,
     CustomField,
@@ -149,7 +150,12 @@ class Config:
         desc_fields = validate_desc(
             data.get("desc_fields", list(DEFAULT_DESC_FIELDS)), custom
         )
-        if desc_fields == list(PREVIOUS_DEFAULT_DESC_FIELDS):
+        # Settings written before the marker below are upgraded once; after that
+        # the saved list is what the user chose, even if it matches an old default.
+        if data.get("desc_fields_configurable") is not True and desc_fields in (
+            list(PREVIOUS_DEFAULT_DESC_FIELDS),
+            list(PRE_CHOKE_DEFAULT_DESC_FIELDS),
+        ):
             desc_fields = list(DEFAULT_DESC_FIELDS)
         config = cls(
             base_dir=Path(base),
@@ -204,6 +210,7 @@ class Config:
             "sharing": vars(self.sharing),
             "title_fields": self.title_fields,
             "desc_fields": self.desc_fields,
+            "desc_fields_configurable": True,
             "custom_fields": custom_fields_to_json(self.custom_fields),
         }
         return json.dumps(data, indent=2).encode("utf-8")

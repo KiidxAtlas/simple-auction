@@ -3,7 +3,6 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from html import escape
 
 import httpx
@@ -55,8 +54,6 @@ class _Turn:
     notice: str = ""  # why the answer is missing or cut short
     note: str = ""  # about how the answer was made (e.g. without web search)
     photos: int = 0  # photos sent along with this question
-    completed: bool = False
-    saved: bool = False
 
 
 def _api_message(e: ce.APIStatusError) -> str:
@@ -67,6 +64,41 @@ def _api_message(e: ce.APIStatusError) -> str:
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         return str(body["error"].get("message") or e.message)
     return str(e.message)
+
+
+def failure_message(e: Exception) -> str | None:
+    """What to tell staff when a Gemini request raised `e`; None when the
+    error is unexpected (callers log it and show RESEARCH_FAILED)."""
+    match e:
+        case MissingApiKeyError():
+            return strings.RESEARCH_NO_KEY
+        case ce.AuthenticationError() | ce.PermissionDeniedError():
+            return strings.RESEARCH_BAD_KEY
+        case ce.RateLimitError():
+            return strings.RESEARCH_BUSY
+        case ce.APIStatusError():
+            message = _api_message(e)
+            log.warning("Research request failed %s: %s", e.status_code, message)
+            if e.status_code == 400 and "api key" in message.lower():
+                return strings.RESEARCH_BAD_KEY
+            if e.status_code == 402:  # prepaid billing with no credit left
+                return strings.RESEARCH_NO_CREDIT
+            return strings.RESEARCH_API_ERROR.format(error=message)
+        case ce.APIConnectionError():
+            return strings.RESEARCH_OFFLINE
+        case errors.ClientError():  # 4xx
+            log.warning("Research request rejected %s: %s", e.code, e.message)
+            if e.code == 429:
+                return strings.RESEARCH_BUSY
+            if e.code in (400, 401, 403) and "key" in (e.message or "").lower():
+                return strings.RESEARCH_BAD_KEY
+            return strings.RESEARCH_API_ERROR.format(error=e.message)
+        case errors.APIError() | ResearchFailedError():  # 5xx, or mid-stream
+            log.warning("Research failed: %s", e)
+            return strings.RESEARCH_API_ERROR.format(error=e)
+        case httpx.TransportError():
+            return strings.RESEARCH_OFFLINE
+    return None
 
 
 class _Job(QObject):
@@ -145,39 +177,10 @@ class _Job(QObject):
                         self.filled.emit(event.values)
         except asyncio.CancelledError:
             pass  # a deliberate Stop, not an API failure
-        except MissingApiKeyError:
-            self.failed.emit(strings.RESEARCH_NO_KEY)
-        except ce.AuthenticationError, ce.PermissionDeniedError:
-            self.failed.emit(strings.RESEARCH_BAD_KEY)
-        except ce.RateLimitError:
-            self.failed.emit(strings.RESEARCH_BUSY)
-        except ce.APIStatusError as e:
-            message = _api_message(e)
-            log.warning("Research request failed %s: %s", e.status_code, message)
-            if e.status_code == 400 and "api key" in message.lower():
-                self.failed.emit(strings.RESEARCH_BAD_KEY)
-            elif e.status_code == 402:  # prepaid billing with no credit left
-                self.failed.emit(strings.RESEARCH_NO_CREDIT)
-            else:
-                self.failed.emit(strings.RESEARCH_API_ERROR.format(error=message))
-        except ce.APIConnectionError:
-            self.failed.emit(strings.RESEARCH_OFFLINE)
-        except errors.ClientError as e:  # 4xx
-            log.warning("Research request rejected %s: %s", e.code, e.message)
-            if e.code == 429:
-                self.failed.emit(strings.RESEARCH_BUSY)
-            elif e.code in (400, 401, 403) and "key" in (e.message or "").lower():
-                self.failed.emit(strings.RESEARCH_BAD_KEY)
-            else:
-                self.failed.emit(strings.RESEARCH_API_ERROR.format(error=e.message))
-        except (errors.APIError, ResearchFailedError) as e:  # 5xx, or mid-stream
-            log.warning("Research failed: %s", e)
-            self.failed.emit(strings.RESEARCH_API_ERROR.format(error=e))
-        except httpx.TransportError:
-            self.failed.emit(strings.RESEARCH_OFFLINE)
-        except Exception:
-            log.exception("Research failed")
-            self.failed.emit(strings.RESEARCH_FAILED)
+        except Exception as e:
+            if (message := failure_message(e)) is None:
+                log.exception("Research failed")
+            self.failed.emit(message or strings.RESEARCH_FAILED)
         finally:
             try:
                 await events.aclose()
@@ -189,7 +192,6 @@ class _Job(QObject):
 class ResearchPanel(QFrame):
     closed = Signal()
     apply_requested = Signal(dict)  # reviewed auto-fill values: {key: value}
-    packet_saved = Signal(dict)  # explicit capture; caller persists in lot dossier
 
     def __init__(self, lot_provider: Callable[[], Lot | None]) -> None:
         super().__init__()
@@ -297,11 +299,6 @@ class ResearchPanel(QFrame):
             "Results are not an appraisal; verify Sold versus Asking."
         )
         self.comparables_btn.clicked.connect(self.find_comparables)
-        self.save_packet_btn = QPushButton("Save to packet")
-        self.save_packet_btn.setToolTip(
-            "Save the full answer and its sources to this lot's research packet"
-        )
-        self.save_packet_btn.clicked.connect(self.save_packet)
         self.tools_btn = QPushButton("Research tools")
         self.tools_btn.setCheckable(True)
         self.tools_btn.setToolTip("Auto-fill fields and comparable sales")
@@ -317,7 +314,6 @@ class ResearchPanel(QFrame):
         tools.setSpacing(8)
         tools.addWidget(self.tools_btn)
         tools.addWidget(self.identify_btn)
-        tools.addWidget(self.save_packet_btn)
 
         self.question = QLineEdit()
         self.question.setPlaceholderText(strings.RESEARCH_ASK_PLACEHOLDER)
@@ -406,31 +402,6 @@ class ResearchPanel(QFrame):
             comparables=True,
         )
 
-    def save_packet(self) -> None:
-        """Capture the latest completed answer once; persistence belongs to caller."""
-        turn = self._turns[-1] if self._turns else None
-        if self._job is not None or turn is None or not turn.completed or turn.saved:
-            return
-        if not turn.answer.strip() or turn.notice:
-            return
-        record = {
-            "question": turn.question,
-            "answer": turn.answer,
-            "checked_on": datetime.now(UTC).date().isoformat(),
-            "sources": [
-                {"title": title, "url": url}
-                for title, url in turn.sources
-                if safe_source_url(url)
-            ],
-        }
-        turn.saved = True
-        self.packet_saved.emit(record)
-        self.save_packet_btn.setEnabled(False)
-        self.save_packet_btn.hide()
-        self.status.setText(
-            "Answer captured in research packet; verify sources before relying on it."
-        )
-
     def _open_source(self, url) -> None:
         if safe_source_url(url.toString()):
             QDesktopServices.openUrl(url)
@@ -507,7 +478,6 @@ class ResearchPanel(QFrame):
 
     def _on_done(self, turn: _Turn, sources: list) -> None:
         turn.sources = [(str(t), str(u)) for t, u in sources if safe_source_url(u)]
-        turn.completed = True
 
     def _on_notice(self, turn: _Turn, message: str) -> None:
         turn.notice = message
@@ -515,7 +485,6 @@ class ResearchPanel(QFrame):
     def _on_finished(self, turn: _Turn) -> None:
         self._job = None
         if self._stopping:
-            turn.completed = False
             turn.notice = strings.RESEARCH_STOPPED
         if not turn.answer and not turn.notice:
             turn.notice = strings.RESEARCH_STOPPED
@@ -535,17 +504,6 @@ class ResearchPanel(QFrame):
         self.autofill_btn.setEnabled(self._has_lot and not busy)
         self.identify_btn.setEnabled(self._has_lot and not busy)
         self.comparables_btn.setEnabled(self._has_lot and not busy)
-        last = self._turns[-1] if self._turns else None
-        can_save = bool(
-            not busy
-            and last
-            and last.completed
-            and not last.saved
-            and last.answer.strip()
-            and not last.notice
-        )
-        self.save_packet_btn.setEnabled(can_save)
-        self.save_packet_btn.setVisible(can_save)
 
     # -- rendering ----------------------------------------------------------
 

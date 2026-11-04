@@ -148,3 +148,23 @@ def test_shared_removed_photos_are_available_in_revision(saved):
     payload = db.dispatch("recovery_get", {"id": entry["id"]})
     assert payload["kind"] == "revision"
     assert "41001.jpg" in recovery.decode_photos(payload)
+
+
+def test_failed_snapshot_export_can_be_retried(tmp_path, monkeypatch):
+    destination = tmp_path / "export"
+    payload = {"kind": "revision", "lots": [], "photos": {}}
+    original = recovery.storage.commit
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(recovery.storage, "commit", fail)
+    with pytest.raises(OSError, match="disk full"):
+        recovery.export_snapshot(payload, destination)
+    assert not destination.exists()
+    monkeypatch.setattr(recovery.storage, "commit", original)
+    assert recovery.export_snapshot(payload, destination) == 0
+    assert json.loads((destination / "snapshot.json").read_text()) == {
+        "kind": "revision",
+        "lots": [],
+    }

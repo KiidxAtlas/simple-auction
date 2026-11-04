@@ -19,11 +19,28 @@ def _any_of(names: Iterable[str]) -> str | None:
     return "|".join(re.escape(n) for n in unique) or None
 
 
-def title_case_name(value: str) -> str:
-    """Capitalize word initials without damaging model codes or mixed-case names."""
-    return re.sub(
-        r"(?<!\w)[^\W\d_]", lambda match: match.group().upper(), value.strip()
-    )
+def title_case_name(
+    value: str, *, preserve: Iterable[str] = (), strip: bool = True
+) -> str:
+    """Capitalize word initials without damaging mixed-case codes or identifiers.
+
+    Apostrophes inside words are not word starts (Owner's, not Owner'S).
+    Existing capitals are intentional: ACP, AR-15 and McMillan stay intact.
+    """
+    value = value.strip() if strip else value
+    protected = sorted({text for text in preserve if text}, key=len, reverse=True)
+    initials = r"(?<![\w'’])[^\W\d_]"
+    if protected:
+        tokens = "|".join(re.escape(text) for text in protected)
+        pattern = rf"(?P<keep>(?<!\w)(?:{tokens})(?!\w))|{initials}"
+        return re.sub(
+            pattern,
+            lambda match: (
+                match.group() if match.group("keep") else match.group().upper()
+            ),
+            value,
+        )
+    return re.sub(initials, lambda match: match.group().upper(), value)
 
 
 def _strip_suffix(title: str, known: Iterable[str]) -> str:
@@ -61,19 +78,27 @@ def condition_desc(
     known: Iterable[str] = (),
     *,
     known_notes: Iterable[str] = (),
+    claim_unmatched: bool = True,
 ) -> str:
     """Update generated condition wording without deleting surrounding prose.
 
     Only recognised note prefixes are replaceable. Unfamiliar wording may be a
     user's edit, so retain it rather than guessing where generated text ends.
     Existing condition lines stay in place, including text written after them.
+    Only the first "Condition:" line is ours to replace; later lines are kept
+    as written unless they repeat a recognised generated note.
+
+    `claim_unmatched=False` says the previous condition wrote no generated
+    sentence, so unfamiliar "Condition:" lines are the user's own. An
+    unfamiliar first line is also never claimed while a recognised generated
+    line exists elsewhere in the description. Callers that don't know this keep
+    the default, which claims the first unfamiliar line.
     """
-    # An empty configured note opts out entirely, including the name-only line.
-    # Do not remove or normalise description text already saved by the user.
-    if condition and not note.strip():
-        return desc
+    # An empty configured note opts out of writing a sentence. Generated text
+    # from a previous note is still removed; anything else is left untouched.
+    opt_out = bool(condition) and not note.strip()
     alts = _any_of([*known, condition])
-    line = f"Condition: {condition}. {note}".strip() if condition else ""
+    line = "" if opt_out or not condition else f"Condition: {condition}. {note}".strip()
     notes = sorted(
         {
             text.strip()
@@ -93,30 +118,46 @@ def condition_desc(
         key=len,
         reverse=True,
     )
+
+    def generated_note(content: str) -> str | None:
+        return next(
+            (p for p in notes if content.casefold().startswith(p.casefold())), None
+        )
+
+    condition_re = rf"^Condition:[ \t]*(?:{alts})\.(?P<tail>[^\n]*)"
     found = False
+    stripped = False
+    claimable = claim_unmatched and not any(
+        generated_note(m.group("tail").lstrip(" \t"))
+        for m in re.finditer(condition_re, desc, flags=re.MULTILINE | re.IGNORECASE)
+    )
 
     def replace_line(match: re.Match) -> str:
-        nonlocal found
+        nonlocal found, stripped
         tail = match.group("tail")
         content = tail.lstrip(" \t")
-        for previous in notes:
-            if content.casefold().startswith(previous.casefold()):
-                tail = content[len(previous) :]
-                break
-        replacement = "" if found else line
+        generated = generated_note(content)
+        if generated is not None:
+            tail = content[len(generated) :]
+            stripped = True
+        elif found or opt_out or not claimable:
+            return match.group(0)  # manual wording: leave exactly as written
+        first = not found
         found = True
-        if not replacement:
+        if not first or not line:
             return tail.lstrip(" \t")
         separator = " " if tail and not tail[0].isspace() else ""
-        return replacement + separator + tail
+        return line + separator + tail
 
     if alts:
         desc = re.sub(
-            rf"^Condition:[ \t]*(?:{alts})\.(?P<tail>[^\n]*)",
+            condition_re,
             replace_line,
             desc,
             flags=re.MULTILINE | re.IGNORECASE,
         )
+    if opt_out and not stripped:
+        return desc  # nothing generated to remove: keep the saved text exactly
     base = re.sub(r"\n{3,}", "\n\n", desc).strip()
     if found or not line:
         return base

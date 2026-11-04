@@ -30,6 +30,9 @@ def test_english_and_auction_words_are_correct(engine):
         "can't",
         "can’t",
         "rifle’s",
+        "bbl",
+        "Sako",
+        "Tikka",
     ):
         assert engine.correct(word), word
     assert not engine.correct("MISPELLED")
@@ -195,6 +198,14 @@ def test_word_spans_skip_identifiers_and_addresses_as_whole_tokens():
         "name.surname+lot@example.com badword."
     )
     assert [word for _, _, word in word_spans(text)] == ["Good", "badword"]
+
+
+def test_model_number_hyphens_check_name_parts_but_keep_codes_excluded():
+    text = "1970s-wrng AK-47 M1A-scout 2-stage 9mm-wrn 1970s-WRNG"
+    spans = word_spans(text)
+    assert [word for _, _, word in spans] == ["wrng", "scout", "stage", "wrn", "WRNG"]
+    for start, end, word in spans:
+        assert text[start:end] == word
 
 
 def test_default_path_is_config_sibling(_isolated_home):

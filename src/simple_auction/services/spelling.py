@@ -140,7 +140,39 @@ _VOCABULARY = [
     "Luger",
     "Magnum",
     "NATO",
+    "Sako",
+    "Tikka",
+    "bbl",
+    "bbls",
 ]
+
+
+def _is_name_part(part: str) -> bool:
+    return re.fullmatch(r"[^\W\d_]{3,}", part) is not None and not (
+        part.isupper() and len(part) <= 3
+    )
+
+
+def _excluded_spans(match: re.Match) -> list[tuple[int, int]]:
+    """Units to exclude. In a hyphenated model-number token, name parts are kept
+    ("1970s-wrng" checks "wrng") while codes like "AK-47" stay excluded."""
+    token, start = match.group(), match.start()
+    if (
+        "-" not in token
+        or "_" in token
+        or "@" in token
+        or "://" in token
+        or token.lower().startswith("www.")
+        or not any(char.isdigit() for char in token)
+    ):
+        return [(start, match.end())]
+    spans = []
+    offset = start
+    for part in token.split("-"):
+        if part and not _is_name_part(part):
+            spans.append((offset, offset + len(part)))
+        offset += len(part) + 1
+    return spans
 
 
 def word_spans(text: str) -> list[tuple[int, int, str]]:
@@ -148,15 +180,18 @@ def word_spans(text: str) -> list[tuple[int, int, str]]:
 
     Apostrophes stay in words; URLs, emails, numeric/model tokens and snake_case
     identifiers are excluded as units rather than underlining their letter parts.
+    Hyphenated name parts beside a model number ("1970s-wrng") are still checked.
     Uppercase prose is intentionally not exempt from spelling checks.
     """
-    excluded = list(_EXCLUDED.finditer(text))
+    excluded = [
+        span for match in _EXCLUDED.finditer(text) for span in _excluded_spans(match)
+    ]
     result = []
     index = 0
     for match in _WORD.finditer(text):
-        while index < len(excluded) and excluded[index].end() <= match.start():
+        while index < len(excluded) and excluded[index][1] <= match.start():
             index += 1
-        if index < len(excluded) and excluded[index].start() < match.end():
+        if index < len(excluded) and excluded[index][0] < match.end():
             continue
         result.append((match.start(), match.end(), match.group()))
     return result

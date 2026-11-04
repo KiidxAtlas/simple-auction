@@ -37,7 +37,7 @@ def test_catalogue_context_suggestion_edits_and_undoes_across_fields():
     form.load(
         Lot(
             1,
-            title="An exellent example",
+            title="An Exellent Example",
             serial="serailtypo",
             make="makertypo",
             model="modeltypo",
@@ -49,8 +49,8 @@ def test_catalogue_context_suggestion_edits_and_undoes_across_fields():
     form.title.setFocus()
     QTest.qWait(350)
     original = form.title.text()
-    assert "exellent" in original
-    form.title.setCursorPosition(original.index("exellent") + 3)
+    assert "Exellent" in original
+    form.title.setCursorPosition(original.index("Exellent") + 3)
     opened = []
 
     def choose_suggestion():
@@ -75,7 +75,7 @@ def test_catalogue_context_suggestion_edits_and_undoes_across_fields():
     )
     QApplication.sendEvent(form.title, event)
     assert opened
-    assert form.title.text() == original.replace("exellent", "excellent")
+    assert form.title.text() == original.replace("Exellent", "Excellent")
     form.title.undo()
     assert form.title.text() == original
     assert form.collect().serial == "serailtypo"
@@ -97,9 +97,9 @@ def test_catalogue_context_suggestion_edits_and_undoes_across_fields():
         QTest.qWait(250)
         assert adapter.qt_spans == [(0, 8)]
         adapter.replace("exellent", 0, 8, "excellent")
-        assert field.text() == "excellent"
+        assert field.text().casefold() == "excellent"
         field.undo()
-        assert field.text() == "exellent"
+        assert field.text().casefold() == "exellent"
     assert "exellent" in [word.casefold() for word in checker.checked]
     form.mark_saved()
     form.close()
@@ -109,12 +109,11 @@ def test_catalogue_context_suggestion_edits_and_undoes_across_fields():
     app.processEvents()
 
 
-def test_revealing_api_key_does_not_enable_spelling_but_notes_are_checked(
+def test_revealing_api_key_does_not_enable_spelling_but_prose_is_checked(
     tmp_path, monkeypatch
 ):
     from simple_auction.services import api_key
     from simple_auction.services.config import Config
-    from simple_auction.ui.dossier_dialog import DossierDialog
     from simple_auction.ui.settings import SECTION_RESEARCH, SettingsDialog
 
     app = QApplication.instance() or QApplication([])
@@ -133,15 +132,15 @@ def test_revealing_api_key_does_not_enable_spelling_but_notes_are_checked(
     assert settings.key.property("spellcheck") is False
     assert "credentialtypo" not in checker.checked
     settings.close()
-    notes = DossierDialog(Lot(1))
-    notes.notes.setPlainText("An exellent example")
-    notes.show()
-    notes.notes.setFocus()
+    form = LotForm()
+    form.load(Lot(1, desc="An exellent example"), 1000)
+    form.show()
+    form.desc.setFocus()
     QTest.qWait(250)
     assert "exellent" in checker.checked
-    notes.close()
+    form.close()
     settings.deleteLater()
-    notes.deleteLater()
+    form.deleteLater()
     manager.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()

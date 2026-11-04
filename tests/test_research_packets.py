@@ -1,11 +1,11 @@
-"""Research capture and reviewed identification, without external AI calls."""
+"""Research answers, sources and reviewed identification, without external AI calls."""
 
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from simple_auction.models import Lot
 from simple_auction.services.research import (
@@ -14,6 +14,7 @@ from simple_auction.services.research import (
     describe_lot,
     safe_source_url,
 )
+from simple_auction.ui import strings
 from simple_auction.ui.autofill_dialog import AutofillDialog
 from simple_auction.ui.components import research_panel as panel_module
 from simple_auction.ui.components.research_panel import ResearchPanel
@@ -54,49 +55,40 @@ def complete(panel, app, answer="A documented answer"):
     app.processEvents()
 
 
-def test_completed_answer_requires_explicit_save_and_captures_sources(panel, app):
-    packets = []
-    panel.packet_saved.connect(packets.append)
+def test_completed_answer_stays_visible_with_its_sources(panel, app):
     panel.research_lot()
-    assert not panel.save_packet_btn.isEnabled()
-    panel.save_packet()
-    assert packets == []
     complete(panel, app)
-    assert packets == []
-    assert panel.save_packet_btn.isEnabled()
-    panel.save_packet_btn.click()
-    assert len(packets) == 1
-    assert packets[0]["answer"] == "A documented answer"
-    assert packets[0]["sources"] == [
-        {"title": "Reference", "url": "https://example.com/result"}
-    ]
-    assert len(packets[0]["checked_on"]) == 10
-    panel.save_packet()
-    assert len(packets) == 1
+    assert "A documented answer" in panel.transcript.toPlainText()
+    assert "Reference" not in panel.transcript.toPlainText()
+    panel.sources_btn.click()
+    document = panel.transcript.document().toHtml()
+    assert 'href="https://example.com/result"' in document
+    assert "file:///etc/passwd" not in document
+    assert not hasattr(panel, "packet_saved")
+    buttons = panel.findChildren(QPushButton)
+    assert not [b.text() for b in buttons if "packet" in b.text().lower()]
 
 
-def test_partial_stopped_answer_cannot_be_captured(panel, app):
-    packets = []
-    panel.packet_saved.connect(packets.append)
+def test_stopped_answer_stays_visible_and_is_marked_stopped(panel, app):
     panel.research_lot()
     panel._job.text.emit("Partial answer")
     app.processEvents()
     panel._ask_or_stop()
     panel._job.finished.emit()
     app.processEvents()
-    panel.save_packet()
-    assert packets == []
-    assert not panel.save_packet_btn.isEnabled()
+    visible = panel.transcript.toPlainText()
+    assert "Partial answer" in visible
+    assert strings.RESEARCH_STOPPED in visible
 
 
-def test_failed_answer_cannot_be_saved_and_reset_ignores_old_job(panel, app):
+def test_failed_answer_shows_its_notice_and_reset_ignores_old_job(panel, app):
     panel.research_lot()
     old_job = panel._job
     old_job.text.emit("Partial")
     old_job.failed.emit("Service failed")
     old_job.finished.emit()
     app.processEvents()
-    assert not panel.save_packet_btn.isEnabled()
+    assert "Service failed" in panel.transcript.toPlainText()
     panel.research_lot()
     old_job = panel._job
     panel.reset(13)
@@ -205,9 +197,7 @@ def test_review_shows_photo_current_value_and_requires_overwrite_opt_in(app, tmp
     dialog.deleteLater()
 
 
-def test_reading_controls_keep_full_answers_and_capture_collapsed_sources(panel, app):
-    packets = []
-    panel.packet_saved.connect(packets.append)
+def test_reading_controls_keep_full_answers_and_show_collapsed_sources(panel, app):
     panel.research_lot()
     first_answer = "Earlier identification remains uncertain."
     complete(panel, app, first_answer)
@@ -233,12 +223,6 @@ def test_reading_controls_keep_full_answers_and_capture_collapsed_sources(panel,
     assert 'href="https://example.com/result"' in document
     assert "file:///etc/passwd" not in document
     panel.sources_btn.click()
-    panel.save_packet_btn.click()
-    assert packets[0]["answer"] == latest_answer
-    assert packets[0]["sources"] == [
-        {"title": "Reference", "url": "https://example.com/result"}
-    ]
-    assert panel.save_packet_btn.isHidden()
 
 
 def test_research_tools_disclose_without_starting_requests_and_reset_closes_them(
@@ -251,7 +235,6 @@ def test_research_tools_disclose_without_starting_requests_and_reset_closes_them
     app.processEvents()
     assert panel.extra_tools.isHidden()
     assert panel.photos_toggle.isVisible()
-    assert panel.save_packet_btn.isHidden()
     panel.tools_btn.setFocus()
     QTest.keyClick(panel.tools_btn, Qt.Key.Key_Space)
     assert panel.extra_tools.isVisible()
@@ -264,7 +247,6 @@ def test_research_tools_disclose_without_starting_requests_and_reset_closes_them
         for button in (panel.autofill_btn, panel.identify_btn, panel.comparables_btn)
     )
     complete(panel, app)
-    assert panel.save_packet_btn.isVisible()
     assert panel.autofill_btn.isEnabled()
     panel.sources_btn.click()
     panel.reset(13)
@@ -272,7 +254,6 @@ def test_research_tools_disclose_without_starting_requests_and_reset_closes_them
     assert not panel.history_btn.isChecked()
     assert not panel.sources_btn.isChecked()
     assert panel.history_btn.isHidden() and panel.sources_btn.isHidden()
-    assert panel.save_packet_btn.isHidden()
     assert panel.transcript.toPlainText() == ""
     assert not panel.photos_toggle.isChecked()
     panel.close()
@@ -296,7 +277,6 @@ def test_research_controls_fit_narrow_panel_with_history_and_tools(panel, app, w
         panel.history_btn,
         panel.sources_btn,
         panel.tools_btn,
-        panel.save_packet_btn,
         panel.autofill_btn,
         panel.identify_btn,
         panel.comparables_btn,

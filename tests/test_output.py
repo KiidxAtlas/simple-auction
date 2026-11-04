@@ -147,13 +147,38 @@ def test_an_empty_history_reports_zeroes():
     assert r.median_minutes_between is None
 
 
-def test_pipeline_counts_ready_lots_and_what_blocks_the_rest():
+def test_pipeline_counts_complete_listings_and_blocks_only_missing_details():
+    plain = Lot(
+        1,
+        title="Arsenal SAM7SF",
+        condition="Excellent",
+        make="Arsenal",
+        model="SAM7SF",
+        gun_type="Rifle",
+        photos=[Path("a.jpg")],
+    )
     stuck = Lot(2, title="Only a title")
-    result = kpi.pipeline({41000: [ready_lot(1), stuck]})
+    result = kpi.pipeline({41000: [plain, stuck]})
     assert (result.total, result.ready) == (2, 1)
     assert result.auctions == [kpi.AuctionProgress(41000, 2, 1)]
     blockers = dict(result.blockers)
     assert blockers["Missing photos"] == 1 and blockers["Missing condition"] == 1
+
+
+def test_pipeline_asks_for_a_shotgun_choke_only_when_it_is_missing():
+    shotgun = Lot(
+        3,
+        title="Browning A5",
+        condition="Good",
+        make="Browning",
+        model="A5",
+        gun_type="Shotgun",
+        photos=[Path("a.jpg")],
+    )
+    missing = kpi.pipeline({41000: [shotgun]})
+    assert dict(missing.blockers) == {"Missing choke size": 1, "Missing choke type": 1}
+    shotgun.choke_size, shotgun.choke_type = "Full", "Modified"
+    assert kpi.pipeline({41000: [shotgun]}).ready == 1
 
 
 def test_history_access_is_saved_in_settings(tmp_path):

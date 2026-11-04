@@ -1,3 +1,5 @@
+import asyncio
+import copy
 from types import SimpleNamespace as NS
 
 import httpx
@@ -8,11 +10,16 @@ from simple_auction.constants import RESEARCH_MODEL
 from simple_auction.models import Lot
 from simple_auction.services import research
 from simple_auction.services.research import (
+    RESEARCH_REQUEST,
+    SYSTEM_PROMPT,
     MissingApiKeyError,
     ResearchChat,
     ResearchFailedError,
+    comparable_lot,
     describe_lot,
+    research_request,
 )
+from simple_auction.services.title_layout import CustomField
 
 
 class FakeStream:
@@ -310,3 +317,208 @@ def test_photos_can_be_switched_off(tmp_path):
     chat = ResearchChat(FakeClient(answer("Hi")), include_photos=False)
     run(chat, "Q", Lot(1, photos=[photo]))
     assert isinstance(chat._client.requests[0]["input"], str)
+
+
+GAP_MARKER = "Not recorded (not necessarily required): "
+
+
+def gaps(request_text):
+    """The gap list research_request reports, as a list of labels."""
+    line = next(x for x in request_text.splitlines() if x.startswith(GAP_MARKER))
+    text = line.removeprefix(GAP_MARKER)
+    return [] if text.startswith("None") else text.split(", ")
+
+
+FILLED = {
+    "make": "Colt",
+    "model": "Python",
+    "caliber": ".357 Magnum",
+    "year": 1965,
+    "serial": "A123",
+    "barrel_length": "6 inches",
+    "condition": "Fair",
+}
+CHOKE_GAPS = ["Choke size", "Choke type"]
+
+
+@pytest.mark.parametrize(
+    "gun_type, blank_chokes_listed",
+    [
+        ("Shotgun", True),
+        ("Pump Shotgun", True),
+        ("Rifle", False),
+        ("Handgun", False),
+        ("", False),
+    ],
+)
+def test_research_gaps_list_blank_fields_and_shotgun_chokes_only(
+    gun_type, blank_chokes_listed
+):
+    lot = Lot(1, gun_type=gun_type, make="Colt", condition="Fair", year=1965)
+    found = gaps(research_request(lot))
+    assert "Make" not in found and "Condition" not in found and "Year" not in found
+    assert {"Model", "Caliber", "Serial number", "Barrel length"} <= set(found)
+    listed = [c in found for c in CHOKE_GAPS]
+    assert all(listed) if blank_chokes_listed else not any(listed)
+
+
+def test_research_gaps_none_when_everything_recorded():
+    lot = Lot(1, gun_type="Shotgun", choke_size="Full", choke_type="Screw-in", **FILLED)
+    assert gaps(research_request(lot)) == []
+
+
+def test_whitespace_only_counts_as_a_gap():
+    assert "Make" in gaps(research_request(Lot(1, make="   ")))
+
+
+def test_custom_fields_listed_only_while_blank():
+    scope = CustomField("scope", "Scope mount")
+    blank = research_request(Lot(1), [scope])
+    filled = research_request(Lot(1, custom={"scope": "Weaver"}), [scope])
+    assert "Scope mount" in gaps(blank)
+    assert "Scope mount" not in gaps(filled)
+
+
+@pytest.mark.parametrize(
+    "ca_legality, shown",
+    [("N/A", False), ("Legal for CA", True), ("Not CA legal", True)],
+)
+def test_describe_lot_sends_choke_and_ca_legality_for_audit(ca_legality, shown):
+    lot = Lot(
+        1,
+        gun_type="Shotgun",
+        choke_size="Full",
+        choke_type="Screw-in",
+        ca_legality=ca_legality,
+    )
+    d = describe_lot(lot)
+    assert "Choke size: Full" in d and "Choke type: Screw-in" in d
+    assert ("CA legality (as catalogued): " + ca_legality in d) is shown
+
+
+def test_standard_research_refreshes_gaps_without_mutating_lot():
+    client = FakeClient(answer("a", "i1"), answer("b", "i2"), answer("c", "i3"))
+    chat = ResearchChat(client)
+    lot = Lot(1, gun_type="Shotgun", title="Remington 870", owner="J. Miller")
+    run(chat, RESEARCH_REQUEST, lot)
+    before = copy.deepcopy(vars(lot))
+    first_gaps = gaps(client.requests[0]["input"])
+    assert "Make" in first_gaps and "Choke size" in first_gaps
+    run(chat, RESEARCH_REQUEST, lot)  # nothing changed: gaps unchanged
+    assert vars(lot) == before
+
+    lot.make = "Remington"
+    lot.choke_size = "Full"
+    run(chat, RESEARCH_REQUEST, lot)
+    refreshed = client.requests[2]["input"]
+    assert "Make" not in gaps(refreshed) and "Choke size" not in gaps(refreshed)
+    assert "Choke type" in gaps(refreshed)
+    assert lot.make == "Remington"
+
+
+def test_standard_research_sends_full_context_for_source_checks():
+    client = FakeClient(answer("a"))
+    lot = Lot(
+        1,
+        gun_type="Shotgun",
+        make="Remington",
+        model="870",
+        choke_size="Full",
+        choke_type="Screw-in",
+        ca_legality="Legal for CA",
+        owner="J. Miller",
+        book_no="7",
+    )
+    run(ResearchChat(client), RESEARCH_REQUEST, lot)
+    sent = client.requests[0]["input"]
+    assert sent.startswith("<lot_details>")
+    assert "Choke size: Full" in sent and "Choke type: Screw-in" in sent
+    assert "CA legality (as catalogued): Legal for CA" in sent
+    assert "Miller" not in sent and "Book" not in sent
+
+
+def test_changed_choke_resends_context_and_plain_follow_up_stays_plain():
+    client = FakeClient(
+        answer("a", "i1"), answer("b", "i2"), answer("c", "i3"), answer("d", "i4")
+    )
+    chat = ResearchChat(client)
+    lot = Lot(1, gun_type="Shotgun", choke_size="Full")
+    run(chat, RESEARCH_REQUEST, lot)
+    run(chat, RESEARCH_REQUEST, lot)  # unchanged: no context resend
+    lot.choke_size = "Modified"
+    run(chat, RESEARCH_REQUEST, lot)
+    first, unchanged, changed = (r["input"] for r in client.requests)
+    assert first.startswith("<lot_details>") and "Choke size: Full" in first
+    assert not unchanged.startswith("<lot_details>")
+    assert changed.startswith("<lot_details>") and "Choke size: Modified" in changed
+    run(chat, "Which year is it?", lot)
+    assert client.requests[3]["input"] == "Which year is it?"
+    assert client.requests[3]["previous_interaction_id"] == "i3"
+
+
+def test_comparable_context_excludes_choke_and_ca_fields():
+    lot = Lot(
+        1,
+        gun_type="Shotgun",
+        make="Remington",
+        choke_size="Full",
+        choke_type="Screw-in",
+        ca_legality="Legal for CA",
+    )
+    sent = describe_lot(comparable_lot(lot))
+    assert "Remington" in sent and "Shotgun" in sent
+    assert "Choke" not in sent and "CA legality" not in sent
+
+
+def test_async_research_sends_the_same_gap_payload_as_sync():
+    lot = Lot(1, gun_type="Shotgun", make="Colt", choke_size="Full")
+    sync_client = FakeClient(answer("a"))
+    run(ResearchChat(sync_client), RESEARCH_REQUEST, lot)
+
+    requests = []
+
+    class Stream:
+        def __init__(self, events):
+            self.events = iter(events)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.events)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def close(self):
+            pass
+
+    async def create(**request):
+        requests.append(request)
+        return Stream([created("a1"), text("Answer"), completed()])
+
+    async def run_async():
+        return [
+            e
+            async for e in ResearchChat(
+                NS(aio=NS(interactions=NS(create=create)))
+            ).ask_async(RESEARCH_REQUEST, lot)
+        ]
+
+    events = asyncio.run(run_async())
+    assert events[-1].kind == "done"
+    assert gaps(requests[0]["input"]) == gaps(sync_client.requests[0]["input"])
+    assert "Choke size" not in gaps(requests[0]["input"])
+
+
+def test_system_prompt_names_the_three_research_sections():
+    for heading in ("Field checks", "Useful findings", "Verify next"):
+        assert heading in SYSTEM_PROMPT
+    assert "Never change catalogue fields" in SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("gun_type", ["Rifle", "Handgun", ""])
+def test_hidden_choke_values_do_not_distract_research(gun_type):
+    lot = Lot(1, gun_type=gun_type, choke_size="Full", choke_type="Fixed")
+    assert "Choke" not in describe_lot(lot)
+    assert lot.choke_size == "Full" and lot.choke_type == "Fixed"

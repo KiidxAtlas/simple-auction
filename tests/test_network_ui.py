@@ -98,14 +98,14 @@ def test_two_windows_share_create_edit_photos_and_csv(windows, tmp_path, monkeyp
     assert a.flush()
     poll(b)
     b.open_lot(a.auction_no, a.lot_no)
-    assert b.form.title.text() == "Shared title"
+    assert b.form.title.text() == "Shared Title"
     assert len(b.form.collect().photos) == 1
     with Image.open(b.form.collect().photos[0]) as img:
         assert img.format == "JPEG"
     b.form.owner.setText("Other person")
     assert b.flush()
     poll(a)
-    assert a.form.owner.text() == "Other person"
+    assert a.form.owner.text() == "Other Person"
     output = tmp_path / "export.csv"
     monkeypatch.setattr(
         QFileDialog,
@@ -122,8 +122,8 @@ def test_two_windows_share_create_edit_photos_and_csv(windows, tmp_path, monkeyp
         "Owner",
         "Book Number",
     ]
-    assert lots[0]["Owner"] == "Other person"
-    assert lots[0]["Title"] == "Shared title"
+    assert lots[0]["Owner"] == "Other Person"
+    assert lots[0]["Title"] == "Shared Title"
     assert lots[0]["Book Number"] == "00789"
 
     workbook = tmp_path / "shared.xlsx"
@@ -134,7 +134,7 @@ def test_two_windows_share_create_edit_photos_and_csv(windows, tmp_path, monkeyp
     )
     a.export_auction(a.auction_no)
     sheet = read_xlsx(workbook)
-    assert sheet["D2"].value == "Other person"
+    assert sheet["D2"].value == "Other Person"
     assert sheet["E2"].value == "00789"
     assert sheet["E2"].number_format == "@"
 
@@ -182,12 +182,12 @@ def test_local_export_formats_and_cancel(
                 "Owner",
                 "Book Number",
             ]
-            assert lots[0]["Title"] == 'Café, "special"'
+            assert lots[0]["Title"] == 'Café, "Special"'
             assert lots[0]["Book Number"] == "0123"
             assert not errors
         else:
             sheet = read_xlsx(tmp_path / expected)
-            assert sheet["B2"].value == 'Café, "special"'
+            assert sheet["B2"].value == 'Café, "Special"'
             assert sheet["C2"].value == "First line Second line"
             assert sheet["E2"].value == "0123"
             assert sheet["E2"].number_format == "@"
@@ -252,7 +252,7 @@ def test_conflicting_draft_is_retained_and_explicit_reload_resolves(
     assert a.flush()
     assert not b.flush()
     poll(b)
-    assert b.form.title.text() == "Bob draft" and b.form.is_dirty()
+    assert b.form.title.text() == "Bob Draft" and b.form.is_dirty()
     assert "your edits kept" in b.network_status.text()
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
@@ -261,7 +261,7 @@ def test_conflicting_draft_is_retained_and_explicit_reload_resolves(
     assert b.form.title.text() == "Alice" and not b.form.is_dirty()
     drafts = list((b.config.data_dir / "shared-drafts").glob("*.json"))
     assert len(drafts) == 1
-    assert json.loads(drafts[0].read_text())["lot"]["title"] == "Bob draft"
+    assert json.loads(drafts[0].read_text())["lot"]["title"] == "Bob Draft"
 
 
 def test_shipping_ui_merges_updates_and_recovers_failed_download(
@@ -430,12 +430,12 @@ def test_disconnected_client_can_open_settings_and_keep_unsaved_draft(
         Config, "save", lambda self: save(self, self.base_dir / "config.json")
     )
     b.open_settings()
-    assert b.form.title.text() == "Keep this draft"
+    assert b.form.title.text() == "Keep This Draft"
     assert b.form.is_dirty()
     backups = list((b.config.data_dir / "shared-drafts").glob("*.json"))
     assert (
         backups
-        and json.loads(backups[-1].read_text())["lot"]["title"] == "Keep this draft"
+        and json.loads(backups[-1].read_text())["lot"]["title"] == "Keep This Draft"
     )
     monkeypatch.setattr(b.client, "request", original_request)
     assert b.flush()
@@ -614,7 +614,7 @@ def test_remote_deletion_keeps_dirty_local_form(windows):
     assert b.form.is_dirty()
     assert b.form.title.text() == "Keep my unsaved work"
     assert not b.flush()
-    assert b.form.title.text() == "Keep my unsaved work"
+    assert b.form.title.text() == "Keep My Unsaved Work"
 
 
 def test_reload_stops_if_draft_cannot_be_preserved(windows, monkeypatch):
@@ -675,7 +675,10 @@ def test_joining_window_keeps_working_offline_and_syncs_when_host_returns(
         assert "Offline" in b.network_status.text()
         b.form.title.setText("Edited offline")
         assert b.flush()
-        assert b.form.save_state.text() == main_page.strings.SAVED_OFFLINE
+        assert b.form.save_state.text().startswith(
+            main_page.strings.SAVED_OFFLINE + " · "
+        )
+        assert (auction, first) in b._last_saved
         b.create_lot(auction)
         assert b.lot_no == first + 1
         b.form.title.setText("Added offline")
@@ -706,16 +709,16 @@ def test_joining_window_keeps_working_offline_and_syncs_when_host_returns(
         assert not b.client.offline
         assert "Connected" in b.network_status.text()
         assert (b.auction_no, b.lot_no) == (auction, first + 2)
-        assert b.form.title.text() == "Added offline"
+        assert b.form.title.text() == "Maker Added Offline Good Condition"
         lots = {
             v["lot_number"]: v["title"]
             for v in returned.db.dispatch("snapshot", {})["auctions"][str(auction)]
         }
         # The saved title is composed from the make and condition as well.
         assert lots == {
-            first: "Edited offline",
+            first: "Edited Offline",
             first + 1: "",
-            first + 2: "Maker Added offline Good Condition",
+            first + 2: "Maker Added Offline Good Condition",
         }
         # The output counted offline follows the lot to its new number.
         counted = returned.db.dispatch("snapshot", {})["output"]["info"]
@@ -730,7 +733,14 @@ def test_joining_window_keeps_working_offline_and_syncs_when_host_returns(
             v["lot_number"]: v["title"]
             for v in returned.db.dispatch("snapshot", {})["auctions"][str(auction)]
         }
-        assert after[first + 2] == "Maker Edited after sync Good Condition"
+        # Replacing the whole title deliberately removes generated wording;
+        # reconnecting must not put it back or discard the underlying fields.
+        assert after[first + 2] == "Edited After Sync"
+        b.open_lot(auction, first)
+        b.open_lot(auction, first + 2)
+        assert b.form.title.text() == "Edited After Sync"
+        assert b.form.make.text() == "Maker"
+        assert b.form.condition.currentText() == "Good"
         assert after[first + 1] == ""
         assert warnings == []
     finally:
@@ -783,3 +793,77 @@ def test_joining_computer_is_offered_its_own_hidden_auctions(windows, monkeypatc
     a._local_offer = None
     poll(a)
     assert len(asked) == 2
+
+
+@pytest.mark.parametrize("host_up", [True, False])
+def test_disabling_sharing_in_settings_is_not_reconnected_after_restart(
+    app, host, tmp_path, monkeypatch, host_up
+):
+    save = Config.save
+    monkeypatch.setattr(
+        Config, "save", lambda self: save(self, self.base_dir / "config.json")
+    )
+    joining = Config(
+        base_dir=tmp_path / "client",
+        photos_dir=tmp_path / "client-pics",
+        sharing=network.Sharing(
+            "join", f"127.0.0.1:{host.port}", network.PORT, host.code, host.db.identity
+        ),
+    )
+    joining.save()
+    path = joining.base_dir / "config.json"
+    page = main_page.MainPage(Config.load(path))
+    page._ui_state = QSettings(str(tmp_path / "client.ini"), QSettings.Format.IniFormat)
+    page._network_timer.stop()
+    reopened = None
+    try:
+        # Cache the shared copy while connected, then optionally lose the host.
+        poll(page)
+        assert "Connected" in page.network_status.text()
+        if not host_up:
+            host.close()
+            host.close = lambda: None  # the fixture would stop it again
+
+        def disable(dialog):
+            dialog.network.enabled.setChecked(False)
+            dialog.accept()
+            return dialog.result()
+
+        monkeypatch.setattr(SettingsDialog, "exec", disable)
+        page.open_settings()
+        saved = Config.load(path).sharing
+        assert saved.mode == "off"
+        assert page.config.sharing.mode == "off"
+        assert page.host is None
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+        page = None
+
+        # After a restart nothing may contact a host, even one that is still
+        # running, and the periodic poll must not be scheduled.
+        def contacted(name):
+            def fail(*args, **kwargs):
+                raise AssertionError(f"restart contacted the network via {name}")
+
+            return fail
+
+        monkeypatch.setattr(network, "Client", contacted("Client"))
+        monkeypatch.setattr(network, "Host", contacted("Host"))
+        monkeypatch.setattr(network, "find_hosts", contacted("find_hosts"))
+        reopened = main_page.MainPage(Config.load(path))
+        reopened._ui_state = QSettings(
+            str(tmp_path / "restarted.ini"), QSettings.Format.IniFormat
+        )
+        assert reopened.config.sharing.mode == "off"
+        assert reopened.host is None
+        assert not reopened._network_timer.isActive()
+        assert reopened.network_status.isHidden()
+        app.processEvents()
+        assert reopened._poll_worker is None
+    finally:
+        for window in (page, reopened):
+            if window is not None:
+                window.close()
+                window.deleteLater()
+        app.processEvents()

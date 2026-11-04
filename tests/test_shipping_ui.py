@@ -306,7 +306,7 @@ def test_header_switch_preserves_catalogue_and_save_failure_stays_in_shipping(
         window.nav_catalogue.click()
         assert window.pages.currentWidget() is window.splitter
         assert window.lot_no == current
-        assert window.form.title.text() == "Preserve my lot"
+        assert window.form.title.text() == "Preserve My Lot"
         window.nav_shipping.click()
         monkeypatch.setattr(window.shipping, "flush", lambda **kw: False)
         window.nav_catalogue.click()

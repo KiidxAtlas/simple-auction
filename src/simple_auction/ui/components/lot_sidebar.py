@@ -35,6 +35,7 @@ LOT_ROLE = Qt.ItemDataRole.UserRole + 1
 COUNT_ROLE = Qt.ItemDataRole.UserRole + 2
 TITLE_ROLE = Qt.ItemDataRole.UserRole + 3
 MISSING_ROLE = Qt.ItemDataRole.UserRole + 4  # what the lot still needs
+FINDINGS_ROLE = Qt.ItemDataRole.UserRole + 5  # open AI check findings (text)
 
 # One selected entry: (auction_no, lot_number), lot_number is None for an auction.
 Selection = tuple[int, int | None]
@@ -57,6 +58,7 @@ class LotSidebar(QFrame):
     new_lot = Signal(int)  # auction_no
     lot_selected = Signal(int, int)  # auction_no, lot_number
     export_auction = Signal(int)  # auction_no
+    check_auction = Signal(int)  # auction_no: check its lots with AI
     delete_requested = Signal(list)  # list[Selection]
     import_requested = Signal()
 
@@ -66,6 +68,9 @@ class LotSidebar(QFrame):
         self.setMinimumWidth(theme.SIDEBAR_MIN_WIDTH)
         self.setMaximumWidth(theme.SIDEBAR_MAX_WIDTH)
         self._quiet = False
+        # {(auction_no, lot_number): ["Caliber: problem", ...]} from AI checks.
+        self._findings: dict[tuple[int, int], list[str]] = {}
+        self._auctions: dict[int, list[models.Lot]] = {}
 
         create = QPushButton(strings.CREATE_NEW)
         create.setObjectName("primary")
@@ -156,6 +161,7 @@ class LotSidebar(QFrame):
         }
         self._quiet = True
         self.tree.clear()
+        self._auctions = {number: list(lots) for number, lots in auctions.items()}
         numbers = sorted(auctions)
         for auction_no in numbers:
             lots = auctions[auction_no]
@@ -166,13 +172,41 @@ class LotSidebar(QFrame):
                 child = QTreeWidgetItem(parent, [str(lot.lot_number)])
                 child.setData(0, AUCTION_ROLE, auction_no)
                 child.setData(0, LOT_ROLE, lot.lot_number)
-                child.setData(0, TITLE_ROLE, lot.title)
-                child.setData(0, MISSING_ROLE, missing_fields(lot))
+                self._fill_lot(child, auction_no, lot)
             keep = auction_no in expanded or (first_load and auction_no == numbers[-1])
             parent.setExpanded(keep)
         self._quiet = False
         self._update_attention_count()
         self._filter()
+
+    def _fill_lot(
+        self, child: QTreeWidgetItem, auction_no: int, lot: models.Lot
+    ) -> None:
+        """Write one row's title, missing basic fields and open AI findings."""
+        missing = missing_fields(lot)
+        findings = self._findings.get((auction_no, lot.lot_number))
+        child.setData(0, TITLE_ROLE, lot.title)
+        child.setData(0, MISSING_ROLE, missing)
+        child.setData(0, FINDINGS_ROLE, findings)
+        spoken = [f"Lot {lot.lot_number}: {lot.title or strings.UNTITLED}"]
+        if missing:
+            spoken.append(strings.INCOMPLETE_TIP.format(fields=", ".join(missing)))
+        if findings:
+            spoken.append(strings.AI_FINDINGS_TIP.format(n=len(findings)))
+        child.setData(0, Qt.ItemDataRole.AccessibleTextRole, ", ".join(spoken))
+
+    def _refresh_rows(self) -> None:
+        lots = {
+            (number, lot.lot_number): lot
+            for number, items in self._auctions.items()
+            for lot in items
+        }
+        for parent in self._auction_items():
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                key = (parent.data(0, AUCTION_ROLE), child.data(0, LOT_ROLE))
+                if (lot := lots.get(key)) is not None:
+                    self._fill_lot(child, key[0], lot)
 
     def select(self, auction_no: int, lot_number: int) -> None:
         """Select one lot without re-emitting lot_selected."""
@@ -187,11 +221,14 @@ class LotSidebar(QFrame):
 
     def update_lot(self, auction_no: int, lot: models.Lot) -> None:
         """Update one lot's row in place (keeps selection and scroll)."""
-        child = self._lot_item(auction_no, lot.lot_number)
-        if child is not None:
-            child.setData(0, TITLE_ROLE, lot.title)
-            child.setData(0, MISSING_ROLE, missing_fields(lot))
-            self._update_attention_count()
+        if self._lot_item(auction_no, lot.lot_number) is None:
+            return
+        self._auctions[auction_no] = [
+            lot if other.lot_number == lot.lot_number else other
+            for other in self._auctions.get(auction_no, [])
+        ]
+        self._refresh_rows()
+        self._update_attention_count()
 
     def neighbor(self, auction_no: int, lot_number: int, step: int) -> int | None:
         """The lot `step` places away within the same auction, if any."""
@@ -204,12 +241,26 @@ class LotSidebar(QFrame):
             return parent.child(index).data(0, LOT_ROLE)
         return None
 
+    def set_findings(self, auction_no: int, findings: dict[int, list[str]]) -> None:
+        """Mark an auction's lots that have open AI check findings
+        ({lot number: one line per finding}); others are cleared."""
+        self._findings = {
+            key: value for key, value in self._findings.items() if key[0] != auction_no
+        } | {(auction_no, n): lines for n, lines in findings.items() if lines}
+        self._refresh_rows()
+        self._update_attention_count()
+        self._filter()
+
+    def flagged(self) -> list[Selection]:
+        """Lots marked with open AI check findings."""
+        return sorted(self._findings)
+
     def _update_attention_count(self) -> None:
         count = sum(
             1
             for parent in self._auction_items()
             for j in range(parent.childCount())
-            if parent.child(j).data(0, MISSING_ROLE)
+            if _needs_attention(parent.child(j))
         )
         self.attention.setText(strings.SIDEBAR_ATTENTION.format(n=count))
 
@@ -272,7 +323,7 @@ class LotSidebar(QFrame):
                 text = f"{child.data(0, LOT_ROLE)} {child.data(0, TITLE_ROLE) or ''}"
                 matches = not query or query in text.casefold()
                 visible = matches or auction_match
-                if attention and not child.data(0, MISSING_ROLE):
+                if attention and not _needs_attention(child):
                     visible = False
                 child.setHidden(not visible)
                 shown += visible
@@ -286,11 +337,6 @@ class LotSidebar(QFrame):
             strings.SIDEBAR_NO_MATCH if has_auctions else strings.SIDEBAR_EMPTY
         )
         self.empty_hint.setVisible(not any_visible)
-
-    # -- internals ----------------------------------------------------------
-
-    def _auction_items(self) -> list[QTreeWidgetItem]:
-        return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
 
     def _selection(self) -> list[Selection]:
         return [
@@ -314,6 +360,19 @@ class LotSidebar(QFrame):
         if (
             watched is self.tree
             and event.type() == QEvent.Type.KeyPress
+            and (
+                event.key() == Qt.Key.Key_Menu
+                or (
+                    event.key() == Qt.Key.Key_F10
+                    and event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+                )
+            )
+        ):
+            self._show_keyboard_menu()
+            return True
+        if (
+            watched is self.tree
+            and event.type() == QEvent.Type.KeyPress
             and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
             and event.modifiers() == Qt.KeyboardModifier.NoModifier
         ):
@@ -322,6 +381,16 @@ class LotSidebar(QFrame):
                 item.setExpanded(not item.isExpanded())
                 return True
         return super().eventFilter(watched, event)
+
+    def _show_keyboard_menu(self) -> None:
+        """Open the same context menu for the focused row, for keyboard users."""
+        item = self.tree.currentItem()
+        if item is None:
+            return
+        self.tree.scrollToItem(item)
+        rect = self.tree.visualItemRect(item)
+        if rect.isValid() and not rect.isEmpty():
+            self._show_menu(rect.center())
 
     def _show_menu(self, pos: QPoint) -> None:
         item = self.tree.itemAt(pos)
@@ -342,6 +411,10 @@ class LotSidebar(QFrame):
                 strings.EXPORT_AUCTION, lambda: self.export_auction.emit(auction_no)
             )
             theme.set_icon(export, "export")
+            check = menu.addAction(
+                strings.CHECK_AUCTION, lambda: self.check_auction.emit(auction_no)
+            )
+            theme.set_icon(check, "search")
             menu.addSeparator()
         label = (
             strings.DELETE
@@ -357,6 +430,10 @@ class LotSidebar(QFrame):
         selected = self._selection()
         if selected:
             self.delete_requested.emit(selected)
+
+
+def _needs_attention(item: QTreeWidgetItem) -> bool:
+    return bool(item.data(0, MISSING_ROLE) or item.data(0, FINDINGS_ROLE))
 
 
 class _TreeDelegate(QStyledItemDelegate):
@@ -452,8 +529,31 @@ class _TreeDelegate(QStyledItemDelegate):
             number_width = painter.fontMetrics().horizontalAdvance(lot_text) + 10
             number_rect = QRect(x, row.top(), number_width, row.height())
             painter.drawText(number_rect, Qt.AlignmentFlag.AlignVCenter, lot_text)
-            missing = index.data(MISSING_ROLE) or []
-            right = row.right() - (self.DOT + 14 if missing else 8)
+            findings = index.data(FINDINGS_ROLE) or []
+            right = row.right() - 8
+            badge = None
+            if findings:
+                badge_text = str(len(findings))
+                height = painter.fontMetrics().height() + 2
+                width = max(
+                    painter.fontMetrics().horizontalAdvance(badge_text) + 12, height
+                )
+                badge = QRect(
+                    right - width, row.center().y() - height // 2 + 1, width, height
+                )
+                right = badge.left() - 6
+                if not selected:
+                    # A tinted row and a red edge make flagged lots stand out.
+                    tint = QColor(c.danger)
+                    tint.setAlpha(28)
+                    painter.setBrush(tint)
+                    painter.drawRoundedRect(row, 6, 6)
+                    painter.setBrush(QColor(c.danger))
+                    painter.drawRoundedRect(
+                        QRect(row.left() + 3, row.top() + 7, 3, row.height() - 14),
+                        1.5,
+                        1.5,
+                    )
             title_rect = QRect(
                 number_rect.right() + 6,
                 row.top(),
@@ -475,17 +575,15 @@ class _TreeDelegate(QStyledItemDelegate):
                 title, Qt.TextElideMode.ElideRight, title_rect.width()
             )
             painter.drawText(title_rect, Qt.AlignmentFlag.AlignVCenter, elided)
-            if missing:
+            if badge is not None:
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(c.warning))
-                painter.drawEllipse(
-                    QRect(
-                        row.right() - self.DOT - 10,
-                        row.center().y() - self.DOT // 2 + 1,
-                        self.DOT,
-                        self.DOT,
-                    )
-                )
+                painter.setBrush(QColor(c.danger))
+                painter.drawRoundedRect(badge, badge.height() / 2, badge.height() / 2)
+                font.setItalic(False)
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(font)
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, badge_text)
         painter.restore()
 
     def _paint_chevron(
@@ -556,5 +654,8 @@ class _TreeDelegate(QStyledItemDelegate):
         lines = [index.data(TITLE_ROLE) or strings.UNTITLED]
         if missing := index.data(MISSING_ROLE):
             lines.append(strings.INCOMPLETE_TIP.format(fields=", ".join(missing)))
+        if findings := index.data(FINDINGS_ROLE):
+            lines.append(strings.AI_FINDINGS_TIP.format(n=len(findings)))
+            lines.extend(f"• {line}" for line in findings)
         QToolTip.showText(event.globalPos(), "\n".join(lines), view)
         return True

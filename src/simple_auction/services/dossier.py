@@ -7,6 +7,7 @@ from copy import deepcopy
 from urllib.parse import urlsplit
 
 from simple_auction.models import Lot
+from simple_auction.services.title_layout import is_shotgun_type
 
 STATUSES = ("Unverified", "Source checked", "Documented")
 SHOTS = ("Overall", "Opposite side", "Markings", "Serial", "Defects")
@@ -168,8 +169,8 @@ def duplicates(
     ]
 
 
-def issues(lot: Lot, duplicate: bool = False) -> list[tuple[str, str]]:
-    data = validate(lot.dossier)
+def listing_issues(lot: Lot) -> list[tuple[str, str]]:
+    """Missing listing details, independent of old evidence/approval metadata."""
     result = []
     for label, value, target in (
         ("Title", lot.title, "title"),
@@ -179,9 +180,22 @@ def issues(lot: Lot, duplicate: bool = False) -> list[tuple[str, str]]:
     ):
         if not value.strip():
             result.append((f"Missing {label.lower()}", target))
+    if is_shotgun_type(lot.gun_type):
+        for key, value, label in (
+            ("choke_size", lot.choke_size, "size"),
+            ("choke_type", lot.choke_type, "type"),
+        ):
+            if not value.strip():
+                result.append((f"Missing choke {label}", key))
     if not lot.photos:
         result.append(("Missing photos", "photos"))
-    elif len(data["required_shots"]) < len(SHOTS):
+    return result
+
+
+def issues(lot: Lot, duplicate: bool = False) -> list[tuple[str, str]]:
+    data = validate(lot.dossier)
+    result = listing_issues(lot)
+    if lot.photos and len(data["required_shots"]) < len(SHOTS):
         result.append(("Review important photo checklist", "photos"))
     if data["status"] == "Unverified":
         result.append(("Identification unverified", "evidence"))
@@ -200,4 +214,27 @@ def issues(lot: Lot, duplicate: bool = False) -> list[tuple[str, str]]:
         data["duplicate_notes"].strip() or data["relisted_from"].strip()
     ):
         result.append(("Duplicate make/serial needs review", "duplicates"))
+    return result
+
+
+def catalogue_issues(
+    auctions: dict[int, list[Lot]],
+) -> dict[tuple[int, int], list[tuple[str, str]]]:
+    """Publication checks for a catalogue, indexing duplicate identities once."""
+    from collections import Counter
+
+    keys = Counter(
+        key
+        for lots in auctions.values()
+        for lot in lots
+        if (key := serial_key(lot)) is not None
+    )
+    result = {}
+    for auction, lots in auctions.items():
+        for lot in lots:
+            try:
+                checks = issues(lot, keys.get(serial_key(lot), 0) > 1)
+            except (ValueError, TypeError) as error:
+                checks = [(f"Publication checks unavailable: {error}", "evidence")]
+            result[(auction, lot.lot_number)] = checks
     return result

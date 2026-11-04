@@ -271,3 +271,25 @@ def test_empty_details_batch_does_not_create_sidecar(tmp_path):
     path = tmp_path / "details.json"
     lot_details.save_many(path, [Lot(lot_number=41001)])
     assert not path.exists()
+
+
+def test_legacy_shotgun_sidecar_without_chokes_is_stable_across_saves(saved):
+    workbook, details, photos, _ = saved
+    details.write_text(
+        json.dumps({"41001": {"make": "Original", "gun_type": "Shotgun"}}),
+        encoding="utf-8",
+    )
+    first = catalogue.load(workbook, details)[0]
+    assert (first.choke_size, first.choke_type) == ("", "")
+    catalogue.save(workbook, details, photos, first)
+    settled = _snapshot(workbook, details, photos)
+    for _ in range(3):
+        lot = catalogue.load(workbook, details)[0]
+        assert (lot.title, lot.make, lot.gun_type) == (
+            "Original",
+            "Original",
+            "Shotgun",
+        )
+        catalogue.save(workbook, details, photos, lot)
+    assert _snapshot(workbook, details, photos) == settled
+    assert "choke_" not in details.read_text(encoding="utf-8")

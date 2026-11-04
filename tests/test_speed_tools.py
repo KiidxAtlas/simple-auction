@@ -1,13 +1,22 @@
 """Duplicate lot, undo delete, go to lot and the toast action."""
 
+import re
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QPlainTextEdit,
+    QPushButton,
+    QWidget,
+)
 
 from simple_auction.models import Lot
-from simple_auction.services import catalogue
+from simple_auction.services import catalogue, dossier
 from simple_auction.services.config import Config
-from simple_auction.ui import main_page
+from simple_auction.ui import main_page, recovery_dialog
 from simple_auction.ui.components.lot_sidebar import LotSidebar
 from simple_auction.ui.toast import Toast
 
@@ -137,12 +146,37 @@ def test_restore_refuses_a_lot_number_that_is_taken_again(tmp_path):
         catalogue.restore(book, details, [lot], {})
 
 
+def ready_lot(number, **changes):
+    """A lot that passes every publication check, so only the changed field is missing."""
+    approved = dossier.empty() | {
+        "status": "Source checked",
+        "required_shots": list(dossier.SHOTS),
+        "review_approved": True,
+        "research_complete": True,
+    }
+    fields = {
+        "make": "Colt",
+        "model": "Python",
+        "serial": f"S{number}",
+        "title": "Colt Python",
+        "condition": "Good",
+        "dossier": approved,
+        "photos": [Path(f"photo{number}.jpg")],
+    }
+    fields.update(changes)
+    return Lot(number, **fields)
+
+
 def test_needs_attention_chip_counts_and_filters_incomplete_lots(app):
     sidebar = LotSidebar()
     sidebar.populate(
         {
-            1000: [Lot(1000, title="Colt", condition="Good"), Lot(1001, title="Colt")],
-            2000: [Lot(2000, title="Ruger", condition="Good")],
+            1000: [ready_lot(1000), ready_lot(1001, condition="")],
+            2000: [
+                ready_lot(
+                    2000, make="Ruger", model="Blackhawk", title="Ruger Blackhawk"
+                )
+            ],
         }
     )
     assert sidebar.attention.text() == "Needs attention (1)"
@@ -156,8 +190,126 @@ def test_needs_attention_chip_counts_and_filters_incomplete_lots(app):
     ]
     assert visible == [1001]
     assert sidebar._auction_items()[1].isHidden()
-    sidebar.update_lot(1000, Lot(1001, title="Colt", condition="Good"))
+    sidebar.update_lot(1000, ready_lot(1001))
     assert sidebar.attention.text() == "Needs attention (0)"
     sidebar.attention.setChecked(False)
     assert not sidebar._auction_items()[1].isHidden()
     sidebar.deleteLater()
+
+
+def test_lots_with_open_ai_findings_are_marked_and_counted(app):
+    sidebar = LotSidebar()
+    sidebar.populate(
+        {
+            1000: [ready_lot(1000)],
+            2000: [
+                ready_lot(
+                    2000, make="Ruger", model="Blackhawk", title="Ruger Blackhawk"
+                )
+            ],
+        }
+    )
+    assert sidebar.attention.text() == "Needs attention (0)"
+    sidebar.set_findings(1000, {1000: ["Caliber: 9mn isn't a caliber"]})
+    assert sidebar.flagged() == [(1000, 1000)]
+    assert sidebar.attention.text() == "Needs attention (1)"
+    sidebar.attention.setChecked(True)
+    assert sidebar._auction_items()[1].isHidden()
+    sidebar.attention.setChecked(False)
+    # Repopulating (refresh) keeps the marks; an empty list clears them.
+    sidebar.populate({1000: [ready_lot(1000)]})
+    child = sidebar._auction_items()[0].child(0)
+    assert child.data(0, Qt.ItemDataRole.UserRole + 5) == [
+        "Caliber: 9mn isn't a caliber"
+    ]
+    sidebar.set_findings(1000, {1000: []})
+    assert sidebar.flagged() == []
+    assert sidebar.attention.text() == "Needs attention (0)"
+    sidebar.deleteLater()
+
+
+def test_toolbar_summarises_the_open_auction_and_gates_auction_actions(window):
+    assert window.auction_summary.text() == "Select a lot to work on an auction"
+    assert not window.auction_export.isEnabled()
+    window.create_auction()
+    auction = window.auction_no
+    assert window.auction_export.isEnabled()
+    window.form.make.setText("Colt")
+    assert window.flush()
+    assert window.auction_summary.text() == f"Auction {auction} · 1 lot"
+
+
+def test_failed_save_keeps_edits_open_and_retry_saves_them(window, monkeypatch):
+    window.create_auction()
+    auction = window.auction_no
+    form = window.form
+    real_save = main_page.catalogue.save
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main_page.catalogue, "save", fail)
+    form.make.setText("Colt")
+    assert not window.flush()
+    assert form.is_dirty()
+    assert form.make.text() == "Colt"
+    assert not form.save_retry_btn.isHidden()
+    assert not form.save_details_btn.isHidden()
+    assert "Couldn't save" in form.save_state.text()
+
+    monkeypatch.setattr(main_page.catalogue, "save", real_save)
+    form.save_retry_btn.click()
+    assert not form.is_dirty()
+    assert form.save_retry_btn.isHidden()
+    assert re.fullmatch(
+        r"Saved on this computer · \d{2}:\d{2}:\d{2}", form.save_state.text()
+    )
+    saved = {lot.lot_number: lot for lot in window._lots(auction)}
+    assert saved[window.lot_no].make == "Colt"
+
+
+def test_save_details_text_is_complete_and_copyable(window, monkeypatch):
+    window.create_auction()
+    form = window.form
+    form.make.setText("Colt")
+    error = "Workbook is locked by Excel"
+
+    def fail(*_args, **_kwargs):
+        raise OSError(error)
+
+    monkeypatch.setattr(main_page.catalogue, "save", fail)
+    assert not window.flush()
+    seen = {}
+
+    def open_and_copy(dialog):
+        text = dialog.findChild(QPlainTextEdit).toPlainText()
+        seen["text"] = text
+        copy = next(
+            b for b in dialog.findChildren(QPushButton) if b.text() == "Copy details"
+        )
+        copy.click()
+        seen["clipboard"] = QApplication.clipboard().text()
+        return 0
+
+    monkeypatch.setattr(QDialog, "exec", open_and_copy)
+    form.save_details_btn.click()
+    assert error in seen["text"]
+    assert "Unsaved edits remain open" in seen["text"]
+    assert seen["clipboard"] == seen["text"]
+
+
+def test_version_history_opens_for_the_current_lot_only(window, monkeypatch):
+    calls = []
+
+    class FakeRecoveryDialog:
+        def __init__(self, config, client, parent, **kwargs):
+            calls.append(kwargs)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(recovery_dialog, "RecoveryDialog", FakeRecoveryDialog)
+    window.create_auction()
+    auction, number = window.auction_no, window.lot_no
+    window.open_version_history()
+    assert calls == [{"auction": auction, "lot_number": number}]

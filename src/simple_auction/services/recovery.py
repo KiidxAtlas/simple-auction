@@ -7,10 +7,12 @@ transaction. No archived absolute paths are ever used as restore destinations.
 import base64
 import json
 import re
+import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from simple_auction.services import storage
@@ -148,13 +150,12 @@ def restore_local(config, identity):
 def export_snapshot(payload, destination):
     """Export text and photos into a new folder only, without overwriting work."""
     photos = decode_photos(payload)
-    destination.mkdir(parents=True, exist_ok=False)
-    changes = {destination / name: raw for name, raw in photos.items()}
+    files = {Path(name): raw for name, raw in photos.items()}
     text = {k: v for k, v in payload.items() if k != "photos"}
-    changes[destination / "snapshot.json"] = json.dumps(
+    files[Path("snapshot.json")] = json.dumps(
         text, ensure_ascii=False, indent=2
     ).encode("utf-8")
-    storage.commit(changes, destination / ".export.transaction")
+    export_files(destination, files)
     return len(photos)
 
 
@@ -162,3 +163,31 @@ def export_local(config, identity, destination):
     with storage.lock, connect(config.data_dir) as db:
         _, _, payload = get(db, identity)
         return export_snapshot(payload, destination)
+
+
+def export_files(destination: Path, files: dict[Path, bytes]) -> None:
+    """Write copies into a folder that must not exist yet.
+
+    Files are staged in a unique sibling folder and renamed into place only after
+    the commit succeeds, so a failed copy leaves no folder behind and the export
+    can be retried. An existing destination is never touched.
+    """
+    if destination.exists():
+        raise FileExistsError(
+            f"{destination.name} already exists; choose another parent folder"
+        )
+    staging = destination.with_name(f".{destination.name}.{uuid4().hex}.partial")
+    staging.mkdir(parents=True)
+    try:
+        storage.commit(
+            {staging / name: raw for name, raw in files.items()},
+            staging / ".export.transaction",
+        )
+        if destination.exists():
+            raise FileExistsError(
+                f"{destination.name} already exists; choose another parent folder"
+            )
+        staging.rename(destination)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise

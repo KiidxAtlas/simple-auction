@@ -3,7 +3,7 @@ import json
 
 import pytest
 from PIL import Image
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from simple_auction.models import Lot
 from simple_auction.services import catalogue, dossier, excel, lot_details, network
@@ -11,8 +11,7 @@ from simple_auction.services.config import Config
 from simple_auction.services.serial_links import DEFAULT_LINKS
 from simple_auction.ui import main_page
 from simple_auction.ui.components.lot_form import LotForm
-from simple_auction.ui.dossier_dialog import DossierDialog
-from simple_auction.ui.workflow_dialogs import DuplicateDialog, WorkQueueDialog
+from simple_auction.ui.workflow_dialogs import DuplicateDialog
 
 
 @pytest.fixture(scope="module")
@@ -157,57 +156,7 @@ def test_official_routing_and_copy_preserves_serial(app, monkeypatch):
     form.deleteLater()
 
 
-def test_evidence_dialog_cancel_and_separate_sources(app, tmp_path):
-    lot = Lot(1)
-    dialog = DossierDialog(lot)
-    dialog.year.setText("1901–1903")
-    dialog.source.setText("https://example.org/a")
-    dialog._save_finding()
-    dialog.year.setText("1905")
-    dialog.source.setText("https://example.org/b")
-    photo = tmp_path / "serial.png"
-    Image.new("RGB", (20, 20), "blue").save(photo)
-    dialog._attach(photo)
-    dialog._save_finding()
-    assert len(dialog.packet["findings"]) == 2
-    assert "Conflicting" in dialog.conflict.text()
-    assert dialog.packet["findings"][1]["attachment"].startswith(
-        "data:image/png;base64,"
-    )
-    assert lot.dossier == {}
-    dialog.reject()
-    assert lot.dossier == {}
-    dialog.deleteLater()
-
-
-def test_comparables_keep_sold_and_asking_separate(app):
-    dialog = DossierDialog(Lot(1))
-    for kind, price in (("Sold", "900"), ("Asking", "1500")):
-        dialog.comp_inputs["kind"].setCurrentText(kind)
-        dialog.comp_inputs["price"].setText(price)
-        dialog.comp_inputs["url"].setText("https://example.org/" + kind)
-        dialog.comp_inputs["premium"].setText("Excluded" if kind == "Sold" else "N/A")
-        dialog._save_comp()
-    assert [(r["kind"], r["price"]) for r in dialog.packet["comparables"]] == [
-        ("Sold", "900"),
-        ("Asking", "1500"),
-    ]
-    dialog.accept()
-    assert dialog.result() == QDialog.DialogCode.Accepted
-    dialog.deleteLater()
-
-
-def test_queue_targets_and_duplicate_review(app, monkeypatch):
-    lot = Lot(1000, make="Colt", serial="123")
-    queue = WorkQueueDialog({1000: [lot]})
-    parent = queue.tree.topLevelItem(0)
-    issue = next(
-        parent.child(i)
-        for i in range(parent.childCount())
-        if "Missing title" in parent.child(i).text(1)
-    )
-    queue._open(issue)
-    assert queue.target == (1000, 1000, "title")
+def test_duplicate_review_requires_reason(app, monkeypatch):
     duplicate = DuplicateDialog([(2000, Lot(2001, title="Earlier lot"))])
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
     duplicate._choose("separate")
@@ -215,7 +164,6 @@ def test_queue_targets_and_duplicate_review(app, monkeypatch):
     duplicate.notes.setText("Distinct variant; checked markings")
     duplicate._choose("separate")
     assert duplicate.explanation == "Distinct variant; checked markings"
-    queue.deleteLater()
     duplicate.deleteLater()
 
 
@@ -234,7 +182,7 @@ def window(app, tmp_path, monkeypatch):
     app.processEvents()
 
 
-def test_research_capture_saved_with_lot_and_survives_reopen(window):
+def test_existing_research_survives_save_and_reopen(window):
     window.create_auction()
     auction, number = window.auction_no, window.lot_no
     record = {
@@ -243,7 +191,8 @@ def test_research_capture_saved_with_lot_and_survives_reopen(window):
         "checked_on": "2026-01-02",
         "sources": [{"title": "Record", "url": "https://example.org"}],
     }
-    window.research.packet_saved.emit(record)
+    window.form.set_dossier(dossier.empty() | {"research": [record]})
+    assert window.flush()
     loaded = catalogue.load(window._path(auction), window._details(auction))[0]
     assert loaded.dossier["research"] == [record]
     window.create_lot(auction)
@@ -271,37 +220,6 @@ def test_shared_database_roundtrip_keeps_packet_and_old_fields(tmp_path):
         ).dossier
         == packet
     )
-
-
-def test_final_dialog_save_keeps_pending_source_comparable_and_question(app):
-    dialog = DossierDialog(Lot(1))
-    dialog.year.setText("1901–1903")
-    dialog.source.setText("https://example.org/factory")
-    dialog.comp_inputs["kind"].setCurrentText("Sold")
-    dialog.comp_inputs["url"].setText("https://example.org/sale")
-    dialog.comp_inputs["price"].setText("900")
-    dialog.research_question.setText("Can the consignor confirm matching numbers?")
-    dialog.accept()
-    assert dialog.result() == QDialog.DialogCode.Accepted
-    assert dialog.packet["findings"][0]["year"] == "1901–1903"
-    assert dialog.packet["comparables"][0]["price"] == "900"
-    assert dialog.packet["research"][0]["answer"] == ""
-    from simple_auction.services.review_sheet import unresolved_questions
-
-    assert unresolved_questions(Lot(1, dossier=dialog.packet)) == [
-        "Can the consignor confirm matching numbers?"
-    ]
-    dialog.deleteLater()
-
-
-def test_invalid_pending_source_keeps_dialog_open(app, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
-    dialog = DossierDialog(Lot(1))
-    dialog.source.setText("https://example.org:invalid")
-    dialog.accept()
-    assert dialog.result() != QDialog.DialogCode.Accepted
-    assert dialog.packet["findings"] == []
-    dialog.deleteLater()
 
 
 def test_review_approval_invalidated_by_material_edits_not_packet_approval(

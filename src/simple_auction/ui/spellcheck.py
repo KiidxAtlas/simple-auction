@@ -290,8 +290,17 @@ class _Adapter(QObject):
             return
         left, right = _utf16(original[:start]), _utf16(original[:end])
         if isinstance(widget, QLineEdit):
-            widget.setSelection(left, right - left)
-            widget.insert(replacement)
+            # The field owner may format the candidate as part of this single
+            # insertion, rather than clear its undo history after correction.
+            formatter = widget.property("spellcheckFormatter")
+            candidate = original[:start] + replacement + original[end:]
+            formatted = formatter(candidate) if callable(formatter) else candidate
+            if formatted != candidate:
+                widget.selectAll()
+                widget.insert(formatted)
+            else:
+                widget.setSelection(left, right - left)
+                widget.insert(replacement)
         else:
             cursor = widget.textCursor()
             cursor.beginEditBlock()

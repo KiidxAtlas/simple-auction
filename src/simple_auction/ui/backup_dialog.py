@@ -27,7 +27,7 @@ class BackupDialog(QDialog):
         self.restored = None
         self.activation_requested = False
         self.setWindowTitle("Backup and restore")
-        self.resize(580, 340)
+        self.resize(600, 380)
         layout = QVBoxLayout(self)
         intro = QLabel(
             "A full backup includes the catalogue, photos, shipping records and settings. "
@@ -38,13 +38,21 @@ class BackupDialog(QDialog):
         layout.addWidget(intro)
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.status.setAccessibleName("Backup status")
         self._refresh_status()
         layout.addWidget(self.status)
-        self.backup_button = QPushButton("Create full backup…")
+        self.backup_button = QPushButton("&Back up now…")
+        self.backup_button.setDefault(True)
+        self.backup_button.setAccessibleDescription(
+            "Create a new full backup ZIP. Existing backups are never replaced."
+        )
         self.backup_button.setEnabled(not self.remote_client)
         self.backup_button.clicked.connect(self._backup)
         layout.addWidget(self.backup_button)
-        self.restore_button = QPushButton("Restore into a new folder…")
+        self.restore_button = QPushButton("Restore into a &new folder…")
+        self.restore_button.setAccessibleDescription(
+            "Open a backup into an empty folder. Current files are not changed."
+        )
         self.restore_button.clicked.connect(self._restore)
         layout.addWidget(self.restore_button)
         if self.remote_client:
@@ -66,11 +74,19 @@ class BackupDialog(QDialog):
 
     def _refresh_status(self):
         value = backup.last_backup_status()
-        self.status.setText(
-            f"Last full backup: {value.get('created_at', 'unknown time')}\n{value.get('path', '')}"
-            if value
-            else "No successful full backup recorded on this computer."
-        )
+        if not value:
+            self.status.setText(
+                "No full backup has been recorded on this computer yet.\n"
+                "Back up now to keep a copy of the catalogue, photos and settings."
+            )
+            return
+        path = str(value.get("path", ""))
+        lines = [f"Last full backup: {value.get('created_at', 'unknown time')}", path]
+        if not path or not Path(path).exists():
+            lines.append(
+                "This backup file is not at the recorded location. Back up now to make a current copy."
+            )
+        self.status.setText("\n".join(lines))
 
     def _backup(self):
         name, _ = QFileDialog.getSaveFileName(

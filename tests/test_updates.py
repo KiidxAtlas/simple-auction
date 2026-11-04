@@ -277,3 +277,21 @@ def test_release_build_manifest_and_platform_commands_are_complete(
     assert sidecar.read_text(encoding="ascii") == (
         f"{hashlib.sha256(artifact.read_bytes()).hexdigest()}  SimpleAuction.exe\n"
     )
+
+
+def test_unexpected_download_failure_notifies_dialog(monkeypatch, tmp_path):
+    from simple_auction.ui import update_dialog
+
+    def failed_download(*args, **kwargs):
+        raise TypeError("unexpected download failure")
+
+    monkeypatch.setattr(update_dialog, "download_update", failed_download)
+    dest = tmp_path / "update.exe"
+    thread = update_dialog.UpdateDownloadThread(
+        "https://example.invalid/update.exe", dest, "Windows", "a" * 64
+    )
+    results = []
+    thread.downloadComplete.connect(lambda *args: results.append(args))
+    thread.run()
+    assert results == [(False, str(dest), "Windows")]
+    assert not dest.exists()

@@ -120,6 +120,10 @@ ICONS = {
         "M14 13l-7.5 7.5a2.12 2.12 0 0 1-3-3L11 10M16 16l6-6M8 8l6-6M9 7l8 8M21 11l-8-8"
     ),
     "chart": "M18 20V10M12 20V4M6 20v-6",
+    "alert": (
+        "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86"
+        "a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"
+    ),
 }
 
 # Widgets showing an icon, so a theme switch can redraw them in its colors.

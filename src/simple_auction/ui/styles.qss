@@ -286,6 +286,14 @@ QPlainTextEdit:focus {
     padding: 6px 8px;
 }
 
+/* Review errors stay visible while a field is hovered or focused. */
+QLineEdit[reviewIssue="true"],
+QPlainTextEdit[reviewIssue="true"],
+QComboBox[reviewIssue="true"],
+QFrame#photoDrop[reviewIssue="true"] {
+    border-color: $danger;
+}
+
 QLineEdit:disabled,
 QComboBox:disabled {
     color: $muted;
@@ -363,6 +371,10 @@ QLabel#fieldHint {
     font-size: ${fs_small}px;
 }
 
+QLabel#fieldHint[state="error"] {
+    color: $danger;
+}
+
 QLabel#emptyTitle {
     font-size: ${fs_title}px;
     font-weight: 700;
@@ -418,6 +430,29 @@ QLabel#cardTitle {
 QLabel#cardIcon {
     background: $accent_soft;
     border-radius: 7px;
+}
+
+/* The open lot's AI check findings: a card that stands out until resolved. */
+QFrame#card[state="attention"] {
+    border: 1px solid $danger;
+}
+
+QFrame#findingRow {
+    border: none;
+    border-top: 1px solid $border;
+}
+
+QPushButton#findingField {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: $danger;
+    font-weight: 600;
+    text-align: left;
+}
+
+QPushButton#findingField:hover {
+    text-decoration: underline;
 }
 
 /* ---- Sidebar ------------------------------------------------------- */

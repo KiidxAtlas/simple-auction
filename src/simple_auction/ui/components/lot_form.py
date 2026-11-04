@@ -2,10 +2,12 @@ import math
 import tempfile
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QDesktopServices,
     QIcon,
@@ -43,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from simple_auction.constants import TITLE_MAX_LENGTH
 from simple_auction.models import Lot
-from simple_auction.services import dossier, image
+from simple_auction.services import check_findings, dossier, image
 from simple_auction.services.conditions import DEFAULT_CONDITIONS, ConditionOption
 from simple_auction.services.listing import (
     condition_desc,
@@ -64,16 +66,17 @@ from simple_auction.services.title_layout import (
     GUN_TYPES,
     CustomField,
     desc_line_map,
-    has_desc_line,
     is_custom_key,
+    is_shotgun_type,
     labels,
     prefixes,
-    update_desc,
+    update_desc_fields,
     update_title,
     validate,
     validate_desc,
 )
 from simple_auction.ui import strings, theme
+from simple_auction.ui.components.lot_findings import LotFindingsCard
 from simple_auction.ui.components.scrollable_line_edit import ScrollableLineEdit
 from simple_auction.ui.flow_layout import FlowLayout
 from simple_auction.ui.photo_preview import PhotoPreview
@@ -177,18 +180,37 @@ class _FieldGrid(QWidget):
         # Our minimum is the one-column width (see minimumSizeHint), so the
         # grid can be narrowed below several columns' width and then reflow.
         self.grid.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        # Items the user has switched off (see set_item_shown).
+        self._off: set[QWidget] = set()
         self._place(max_columns)
+
+    def set_item_shown(self, widget: QWidget, shown: bool) -> None:
+        """Show or hide one item, reflowing so a hidden one leaves no gap."""
+        widget.setVisible(shown)
+        if shown:
+            self._off.discard(widget)
+        else:
+            self._off.add(widget)
+        self.relayout()
+
+    def is_item_shown(self, widget: QWidget) -> bool:
+        return widget not in self._off
 
     def minimumSizeHint(self) -> QSize:
         width = max(
             (
                 w.minimumSizeHint().width()
                 for w, _full in self._items
-                if not w.isHidden()
+                if not w.isHidden() and w not in self._off
             ),
             default=0,
         )
         return QSize(width, self.grid.minimumSize().height())
+
+    def relayout(self) -> None:
+        """Re-place the items after one was shown or hidden."""
+        columns, self._columns = self._columns, 0
+        self._place(columns)
 
     def _place(self, columns: int) -> None:
         if columns == self._columns:
@@ -197,7 +219,8 @@ class _FieldGrid(QWidget):
         for widget, _full in self._items:
             self.grid.removeWidget(widget)
         row = col = 0
-        for widget, full in self._items:
+        # Switched-off items take no cell.
+        for widget, full in ((w, f) for w, f in self._items if w not in self._off):
             if full or columns == 1:
                 if col:
                     row, col = row + 1, 0
@@ -284,6 +307,26 @@ class _PhotoDrop(QFrame):
             event.ignore()
 
 
+SAVE_RETRY = "Retry save"
+SAVE_DETAILS = "Details…"
+CHOKE_SIZE = strings.CHOKE_SIZE
+CHOKE_SIZE_PLACEHOLDER = strings.CHOKE_SIZE_PLACEHOLDER
+CHOKE_SIZE_MISSING = strings.CHOKE_SIZE_MISSING
+LISTING_HINT = "Auto-filled parts follow the fields above; words you type are kept."
+REBUILD = "Rebuild from details…"
+REBUILD_TIP = (
+    "Rewrite the auto-filled title and description from the fields above. "
+    "You'll confirm first; your own wording is kept."
+)
+REBUILD_TITLE = "Rebuild listing text"
+REBUILD_CURRENT = "The title and description already match the details."
+REBUILD_KEEPS = "Your own wording is kept. Rebuild now?"
+LISTING_UPDATED = "Listing text updated from the fields above."
+LISTING_REBUILT = "Listing text rebuilt from the details."
+OVER_LIMIT = "{n} {word} over limit"
+REVIEW_HISTORY = "Version history…"
+
+
 class LotForm(QWidget):
     changed = Signal()  # the user edited something; autosave soon
     save_now = Signal()  # Cmd/Ctrl+S: save without waiting
@@ -295,10 +338,11 @@ class LotForm(QWidget):
     step_requested = Signal(int)  # -1 previous lot, +1 next lot
     serial_lookup_requested = Signal(str)
     research_toggled = Signal(bool)
-    evidence_requested = Signal()
     phone_requested = Signal()
     duplicates_requested = Signal()
     duplicate_requested = Signal()
+    history_requested = Signal()  # Version history for the open lot
+    save_details_requested = Signal()  # the failed save's details
 
     def __init__(self) -> None:
         super().__init__()
@@ -354,6 +398,8 @@ class LotForm(QWidget):
             self.book_no,
         ):
             field.textChanged.connect(self._mark_dirty)
+        self.choke_size.textChanged.connect(self._mark_dirty)
+        self.choke_type.textChanged.connect(self._mark_dirty)
         self.gun_type.currentTextChanged.connect(self._mark_dirty)
         self.desc.textChanged.connect(self._mark_dirty)
         self.condition.currentIndexChanged.connect(self._mark_dirty)
@@ -424,12 +470,21 @@ class LotForm(QWidget):
         self.subtitle.setObjectName("breadcrumb")
         self.save_state = QLabel()
         self.save_state.setObjectName("saveState")
+        self.save_retry_btn = QPushButton(SAVE_RETRY)
+        self.save_retry_btn.setObjectName("primary")
+        self.save_retry_btn.clicked.connect(self.save_now)
+        self.save_retry_btn.hide()
+        self.save_details_btn = QPushButton(SAVE_DETAILS)
+        self.save_details_btn.clicked.connect(self.save_details_requested)
+        self.save_details_btn.hide()
         # Long save errors wrap instead of widening the header.
         self.save_state.setWordWrap(True)
-        self._crumbs = QHBoxLayout()
+        self._crumbs = FlowLayout(spacing=8)
         self._crumbs.setSpacing(12)
         self._crumbs.addWidget(self.subtitle)
-        self._crumbs.addWidget(self.save_state, 1)
+        self._crumbs.addWidget(self.save_state)
+        self._crumbs.addWidget(self.save_retry_btn)
+        self._crumbs.addWidget(self.save_details_btn)
         self.heading = QLabel()
         self.heading.setObjectName("lotTitle")
         self.heading.setWordWrap(True)
@@ -458,12 +513,12 @@ class LotForm(QWidget):
         self.research_btn.toggled.connect(self.research_toggled)
         self.more_btn = _icon_button("more", strings.MORE_TIP)
         more = QMenu(self.more_btn)
-        self.export_action = more.addAction(strings.EXPORT_AUCTION_N.format(n=""))
+        self.export_action = QAction(strings.EXPORT_AUCTION_N.format(n=""), self)
         self.export_action.setToolTip(strings.EXPORT_TIP)
         theme.set_icon(self.export_action, "export")
         self.export_action.triggered.connect(self.export_requested)
+        more.addAction(REVIEW_HISTORY, self.history_requested.emit)
         more.addSeparator()
-        more.addAction("Evidence & publication review…", self.evidence_requested.emit)
         more.addAction("Phone photo intake…", self.phone_requested.emit)
         more.addAction(strings.DUPLICATE_LOT, self._duplicate_lot)
         more.addAction(strings.SHORTCUTS_MENU, self._show_shortcuts)
@@ -500,7 +555,6 @@ class LotForm(QWidget):
         self.model.setPlaceholderText(strings.MODEL_PLACEHOLDER)
         self.model.editingFinished.connect(self._apply_title_fields)
         self.serial = QLineEdit()
-        self.serial.setStyleSheet("QLineEdit { color: #ff0000; }")
         self.serial.setPlaceholderText(strings.SERIAL_PLACEHOLDER)
         self.serial.editingFinished.connect(self._on_serial_done)
         self.serial.textChanged.connect(self._update_lookup_row)
@@ -554,6 +608,45 @@ class LotForm(QWidget):
         self.barrel_length = QLineEdit()
         self.barrel_length.setPlaceholderText(strings.BARREL_PLACEHOLDER)
         self.barrel_length.editingFinished.connect(self._apply_title_fields)
+        # Shown only for a shotgun Type (see _refresh_choke). Hidden, its value is kept.
+        self.choke_size = QLineEdit()
+        self.choke_size.setPlaceholderText(CHOKE_SIZE_PLACEHOLDER)
+        self.choke_size.setAccessibleName(CHOKE_SIZE)
+        self.choke_size.editingFinished.connect(self._apply_title_fields)
+        self.choke_hint = QLabel(CHOKE_SIZE_MISSING)
+        self.choke_hint.setObjectName("fieldHint")
+        self.choke_hint.setWordWrap(True)
+        self.choke_hint.setProperty("state", "error")
+        self.choke_hint.hide()
+        choke_box = QWidget()
+        choke_layout = QVBoxLayout(choke_box)
+        choke_layout.setContentsMargins(0, 0, 0, 0)
+        choke_layout.setSpacing(4)
+        choke_layout.addWidget(_field(CHOKE_SIZE, self.choke_size))
+        choke_layout.addWidget(self.choke_hint)
+        self.choke_box = choke_box
+        self.choke_type = QLineEdit()
+        self.choke_type.setPlaceholderText(strings.CHOKE_TYPE_PLACEHOLDER)
+        self.choke_type.setAccessibleName(strings.CHOKE_TYPE)
+        self.choke_type.editingFinished.connect(self._apply_title_fields)
+        self.choke_type_hint = QLabel(strings.CHOKE_TYPE_MISSING)
+        self.choke_type_hint.setObjectName("fieldHint")
+        self.choke_type_hint.setWordWrap(True)
+        self.choke_type_hint.setProperty("state", "error")
+        self.choke_type_hint.hide()
+        self.choke_type_box = QWidget()
+        choke_type_layout = QVBoxLayout(self.choke_type_box)
+        choke_type_layout.setContentsMargins(0, 0, 0, 0)
+        choke_type_layout.setSpacing(4)
+        choke_type_layout.addWidget(_field(strings.CHOKE_TYPE, self.choke_type))
+        choke_type_layout.addWidget(self.choke_type_hint)
+        # Keep the related choke fields together regardless of outer grid columns.
+        self.choke_row = QWidget()
+        choke_row_layout = QHBoxLayout(self.choke_row)
+        choke_row_layout.setContentsMargins(0, 0, 0, 0)
+        choke_row_layout.setSpacing(theme.SPACING + 2)
+        choke_row_layout.addWidget(self.choke_box, 1, Qt.AlignmentFlag.AlignTop)
+        choke_row_layout.addWidget(self.choke_type_box, 1, Qt.AlignmentFlag.AlignTop)
         self.c_and_r = QCheckBox(strings.C_AND_R_CHECK)
         self.c_and_r.setObjectName("fieldCheck")
         self.c_and_r.setToolTip(strings.C_AND_R_TIP)
@@ -563,22 +656,28 @@ class LotForm(QWidget):
         # One card for what the item is, three short fields to a row when
         # there's room, so the listing below needs no scrolling to reach.
         self.identification_card, id_layout = _card(strings.IDENTIFICATION_CARD)
-        id_layout.addWidget(
-            _FieldGrid(
-                [
-                    (_field(strings.MAKE, self.make), False),
-                    (_field(strings.MODEL, self.model), False),
-                    (_field(strings.CALIBER, self.caliber), False),
-                    (_field(strings.GUN_TYPE, self.gun_type), False),
-                    (_field(strings.BARREL_LENGTH, self.barrel_length), False),
-                    (_field(strings.YEAR, self.year), False),
-                    (_field(strings.C_AND_R, self.c_and_r), False),
-                    (_field(strings.SERIAL, serial_box, buddy=self.serial), True),
-                    (self.lookup_hint, True),
-                ],
-                max_columns=3,
-            )
+        self.id_grid = _FieldGrid(
+            [
+                (_field(strings.MAKE, self.make), False),
+                (_field(strings.MODEL, self.model), False),
+                (_field(strings.CALIBER, self.caliber), False),
+                (_field(strings.GUN_TYPE, self.gun_type), False),
+                (_field(strings.BARREL_LENGTH, self.barrel_length), False),
+                (_field(strings.YEAR, self.year), False),
+                (self.choke_row, True),
+                (_field(strings.C_AND_R, self.c_and_r), False),
+                (_field(strings.SERIAL, serial_box, buddy=self.serial), True),
+                (self.lookup_hint, True),
+            ],
+            max_columns=3,
         )
+        id_layout.addWidget(self.id_grid)
+        self.id_grid.set_item_shown(self.choke_row, False)
+        self.choke_box.hide()
+        self.choke_type_box.hide()
+        self.gun_type.currentTextChanged.connect(self._refresh_choke)
+        self.choke_size.textChanged.connect(self._refresh_choke)
+        self.choke_type.textChanged.connect(self._refresh_choke)
 
         # Fields added in Settings → Listing fields (see set_custom_fields).
         self.custom_card, self._custom_layout = _card(strings.CUSTOM_FIELDS_CARD)
@@ -599,7 +698,7 @@ class LotForm(QWidget):
         self.title.setPlaceholderText(strings.TITLE_PLACEHOLDER)
         self.title.setMaxLength(TITLE_MAX_LENGTH)
         self.title_scroll = ScrollableLineEdit(self.title)
-        self.title.editingFinished.connect(self._apply_condition)
+        self.title.editingFinished.connect(self._apply_title_fields)
         self.title.textChanged.connect(self._update_heading)
         self.title_count = QLabel()
         self.title_count.setObjectName("charCount")
@@ -639,6 +738,22 @@ class LotForm(QWidget):
         listing_layout.addWidget(
             _field(strings.DESC, self.desc, auto_tip=strings.DESC_AUTO_TIP), 1
         )
+        hint_row = QHBoxLayout()
+        hint_row.setSpacing(8)
+        self.listing_hint = QLabel(LISTING_HINT)
+        self.listing_hint.setObjectName("fieldHint")
+        self.listing_hint.setWordWrap(True)
+        self.rebuild_btn = QPushButton(REBUILD)
+        self.rebuild_btn.setToolTip(REBUILD_TIP)
+        self.rebuild_btn.clicked.connect(self._rebuild_from_details)
+        hint_row.addWidget(self.listing_hint, 1)
+        hint_row.addWidget(self.rebuild_btn)
+        listing_layout.addLayout(hint_row)
+        self.listing_note = QLabel()
+        self.listing_note.setObjectName("fieldHint")
+        self.listing_note.setWordWrap(True)
+        self.listing_note.hide()
+        listing_layout.addWidget(self.listing_note)
 
         # Photos: a drop area with thumbnails.
         self.photos_card, photos_layout = _card(strings.PHOTOS_CARD)
@@ -767,6 +882,10 @@ class LotForm(QWidget):
         col_layout.setContentsMargins(0, 0, 0, 0)
         col_layout.setSpacing(16)
         col_layout.addLayout(header)
+        # The open lot's AI check findings, above the fields they are about.
+        self.findings = LotFindingsCard()
+        self.findings.field_requested.connect(self.focus_field)
+        col_layout.addWidget(self.findings)
         col_layout.addLayout(self.top_cards, 1)
         col_layout.addLayout(self.columns)
 
@@ -782,6 +901,23 @@ class LotForm(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         self.scroll = scroll
+        # Use the same formatting on commit and inside a spelling correction,
+        # so correcting a word remains one undoable edit.
+        self._capitalized_edits = dict.fromkeys(
+            (
+                self.make,
+                self.model,
+                self.caliber,
+                self.gun_type.lineEdit(),
+                self.choke_size,
+                self.choke_type,
+                self.owner,
+            ),
+            partial(title_case_name, strip=False),
+        )
+        self._capitalized_edits[self.title] = self._capitalized_title
+        for edit, formatter in self._capitalized_edits.items():
+            edit.setProperty("spellcheckFormatter", formatter)
         # Preview generated text on each keystroke, without normalizing the
         # active input or waiting for autosave / editingFinished.
         for edit in (
@@ -792,6 +928,8 @@ class LotForm(QWidget):
             self.caliber,
             self.gun_type.lineEdit(),
             self.barrel_length,
+            self.choke_size,
+            self.choke_type,
             self.owner,
             self.book_no,
         ):
@@ -843,10 +981,12 @@ class LotForm(QWidget):
         self._photos = []
         self._dirty = False
         self.stack.setCurrentIndex(0)
+        self.findings.set_findings([])
 
     def load(self, lot: Lot, auction_no: int) -> None:
         """Lot -> widgets."""
         self._loading = True
+        self.set_field_issues([])
         self._lot = lot
         self._auction_no = auction_no
         self._photos = list(lot.photos)
@@ -870,6 +1010,8 @@ class LotForm(QWidget):
         self.caliber.setText(lot.caliber)
         self.gun_type.setCurrentText(lot.gun_type)
         self.barrel_length.setText(lot.barrel_length)
+        self.choke_size.setText(lot.choke_size)
+        self.choke_type.setText(lot.choke_type)
         # Show long values from their start, not scrolled to the end.
         for field in (
             self.serial,
@@ -881,6 +1023,8 @@ class LotForm(QWidget):
             self.caliber,
             self.gun_type.lineEdit(),
             self.barrel_length,
+            self.choke_size,
+            self.choke_type,
         ):
             field.setCursorPosition(0)
         self.ca_legality.setCurrentIndex(self.ca_legality.findData(lot.ca_legality))
@@ -899,6 +1043,7 @@ class LotForm(QWidget):
         self._looked_up = lot.serial
         self.lookup_hint.clear()
         self._update_lookup_row()
+        self._refresh_choke()
         self._update_title_count()
         self._refresh_photos()
         self._update_heading()
@@ -907,6 +1052,7 @@ class LotForm(QWidget):
         self._loading = False
         self._dirty = False
         self.set_save_state("saved", strings.ALL_SAVED)
+        self.listing_note.hide()
         # Rewrites an older-style title in the current style. Generated text
         # the user deleted isn't put back: it's only written when its value
         # changes.
@@ -949,11 +1095,23 @@ class LotForm(QWidget):
         self._refresh_photos()
 
     def set_save_state(self, state: str, text: str) -> None:
-        """state is "saved", "pending" or "error" (styled in styles.qss)."""
+        """state is "saved", "pending" or "error" (styled in styles.qss).
+        Retry and Details appear only when a save has failed."""
         self.save_state.setText(text)
         self.save_state.setProperty("state", state)
         self.save_state.style().unpolish(self.save_state)
         self.save_state.style().polish(self.save_state)
+        failed = state == "error"
+        self.save_retry_btn.setVisible(failed)
+        self.save_details_btn.setVisible(failed)
+
+    def set_field_issues(self, issues: list[tuple[str, str]]) -> None:
+        """Highlight actionable listing fields without a publication workflow."""
+        targets = {target for _label, target in issues}
+        for target, widget in self._issue_widgets().items():
+            flagged = target in targets
+            if widget.property("reviewIssue") != flagged:
+                theme.repolish(widget, reviewIssue=flagged)
 
     def show_lookup(self, results: list[LookupResult] | None) -> None:
         """Show a serial lookup result; fill year (and title if empty) on one match.
@@ -1043,6 +1201,8 @@ class LotForm(QWidget):
             barrel_length=self.barrel_length.text().strip(),
             caliber=self.caliber.text().strip(),
             gun_type=self.gun_type.currentText().strip(),
+            choke_size=self.choke_size.text().strip(),
+            choke_type=self.choke_type.text().strip(),
             ca_legality=self.ca_legality.currentData() or "N/A",
             c_and_r=self.c_and_r.isChecked(),
             title_fields=list(self._title_fields),
@@ -1053,17 +1213,8 @@ class LotForm(QWidget):
     def collect_for_save(self) -> Lot:
         """Collect with generated title parts matching the saved fields,
         including programmatic changes that did not emit textEdited."""
-        current = self.collect()
-        title = update_title(
-            self.title.text(),
-            self._applied_title_lot,
-            self._title_fields,
-            current,
-            self._title_fields,
-            self._prefixes,
-            self._applied_prefixes,
-        )
-        return replace(current, title=title)
+        self._apply_title_fields()
+        return self.collect()
 
     def set_custom_fields(self, fields: list[CustomField]) -> None:
         """The extra fields defined in Settings → Listing fields. An open lot
@@ -1148,7 +1299,7 @@ class LotForm(QWidget):
             self._lot = replace(self._lot, dossier=packet)
         self._review_identity = identity
         self._dirty = True
-        self.set_save_state("pending", strings.SAVING)
+        self.set_save_state("pending", strings.UNSAVED_TITLE)
         self.changed.emit()
 
     def _identification_key(self) -> tuple:
@@ -1161,9 +1312,25 @@ class LotForm(QWidget):
                 self.year,
                 self.caliber,
                 self.barrel_length,
+                self.choke_size,
+                self.choke_type,
                 self.gun_type.lineEdit(),
             )
         )
+
+    def _refresh_choke(self, *_args) -> None:
+        """Show both choke fields for a shotgun Type; flag each blank value."""
+        if not hasattr(self, "id_grid"):
+            return
+        shown = is_shotgun_type(self.gun_type.currentText())
+        for edit, hint, box in (
+            (self.choke_size, self.choke_hint, self.choke_box),
+            (self.choke_type, self.choke_type_hint, self.choke_type_box),
+        ):
+            hint.setVisible(shown and not edit.text().strip())
+            box.setVisible(shown)
+        if self.id_grid.is_item_shown(self.choke_row) != shown:
+            self.id_grid.set_item_shown(self.choke_row, shown)
 
     def _photos_changed(self) -> None:
         if self._lot is not None and self._lot.dossier:
@@ -1188,11 +1355,15 @@ class LotForm(QWidget):
                     max_length=10_000,
                 )
             )
-        self.title_count.setText(f"{min(n, TITLE_MAX_LENGTH)}/{TITLE_MAX_LENGTH}")
-        over = n > TITLE_MAX_LENGTH
-        self.title_count.setToolTip(strings.TITLE_TRIMMED if over else "")
-        if self.title_count.property("over") != over:
-            self.title_count.setProperty("over", over)
+        over = n - TITLE_MAX_LENGTH
+        if over > 0:
+            word = "character" if over == 1 else "characters"
+            self.title_count.setText(OVER_LIMIT.format(n=over, word=word))
+        else:
+            self.title_count.setText(f"{n}/{TITLE_MAX_LENGTH}")
+        self.title_count.setToolTip(strings.TITLE_TRIMMED if over > 0 else "")
+        if self.title_count.property("over") != (over > 0):
+            self.title_count.setProperty("over", over > 0)
             self.title_count.style().unpolish(self.title_count)
             self.title_count.style().polish(self.title_count)
 
@@ -1221,6 +1392,12 @@ class LotForm(QWidget):
         )
         self._applied_title_lot = current
         self._applied_prefixes = dict(self._prefixes)
+        # A pause in typing must not eat the separator before the next word.
+        # Stored values are trimmed by collect(), not by the live editor.
+        raw = self.title.text()
+        trailing = raw[len(raw.rstrip()) :]
+        if trailing:
+            title = title.rstrip() + trailing
         if title != self.title.text():
             self.title.setText(title)
         option = find_option(self._conditions, condition)
@@ -1253,24 +1430,41 @@ class LotForm(QWidget):
                     self._applied_condition_note,
                     *(o.note for o in self._conditions),
                 ],
+                claim_unmatched=self._previous_note_written(),
             )
             if desc != text:
                 self.desc.setPlainText(desc)
         self._applied_condition = condition
         self._applied_condition_note = note
 
+    def _previous_note_written(self) -> bool:
+        """False only when the applied condition had an empty note, so no
+        generated sentence exists for an unfamiliar Condition line to claim."""
+        return not self._applied_condition or bool(self._applied_condition_note)
+
+    def _capitalized_title(self, text: str | None = None) -> str:
+        return title_case_name(
+            self.title.text() if text is None else text,
+            preserve=(self.serial.text().strip(), self._applied_title_lot.serial),
+            strip=False,
+        )
+
     def _apply_title_fields(self) -> None:
         """Synchronize the title fields and the description's field lines."""
         if self._lot is None or self._loading:
             return
-        for edit in (self.make, self.model):
-            value = title_case_name(edit.text())
+        before = (self.title.text(), self.desc.toPlainText())
+        for edit, formatter in self._capitalized_edits.items():
+            value = formatter(edit.text())
             if value != edit.text():
                 position = edit.cursorPosition()
                 edit.setText(value)
                 edit.setCursorPosition(min(position, len(value)))
         self._apply_desc_fields(self.collect())
         self._apply_condition()
+        if (self.title.text(), self.desc.toPlainText()) != before:
+            self.listing_note.setText(LISTING_UPDATED)
+            self.listing_note.show()
 
     def _preview_listing(self) -> None:
         """Update generated text without altering the field being typed in."""
@@ -1278,6 +1472,13 @@ class LotForm(QWidget):
             return
         self._apply_desc_fields(self.collect())
         self._apply_condition()
+
+    def _desc_with_fields(
+        self, text: str, new: dict[str, str], new_labels: dict[str, str]
+    ) -> str:
+        """`text` with its intact generated field lines brought up to `new`;
+        lines the user has edited or removed are left alone."""
+        return update_desc_fields(text, self._applied_desc_lines, new, new_labels)
 
     def _apply_desc_fields(self, current: Lot) -> None:
         """Update only intact generated lines; manual edits always take priority."""
@@ -1287,26 +1488,78 @@ class LotForm(QWidget):
         if new == self._applied_desc_lines and new_labels == self._applied_desc_labels:
             return
         text = self.desc.toPlainText()
-        present = set(text.splitlines())
-        lines = [
-            line
-            for key, line in new.items()
-            if self._applied_desc_lines.get(key) in present
-            or (
-                key not in self._applied_desc_lines
-                and not has_desc_line(text, new_labels[key])
-            )
-        ]
-        desc = update_desc(
-            text,
-            [],
-            lines,
-            replace_exact=list(self._applied_desc_lines.values()),
-        )
+        desc = self._desc_with_fields(text, new, new_labels)
         if desc != text:
             self.desc.setPlainText(desc)
         self._applied_desc_lines = new
         self._applied_desc_labels = new_labels
+
+    def _rebuilt_listing(self) -> tuple[str, str]:
+        """The title and description a rebuild from the details would write.
+        Pure: the fields are not changed."""
+        current = self.collect()
+        fields = self._title_fields
+        title = update_title(
+            self.title.text(),
+            self._applied_title_lot,
+            fields,
+            current,
+            fields,
+            self._prefixes,
+            self._applied_prefixes,
+            restore_fields=tuple(fields),
+        )
+        label_for = labels(self._custom_fields)
+        new = desc_line_map(current, self._desc_fields, label_for)
+        new_labels = {k: label_for[k] for k in self._desc_fields}
+        desc = self._desc_with_fields(self.desc.toPlainText(), new, new_labels)
+        option = find_option(self._conditions, current.condition)
+        if option is not None or not current.condition:
+            desc = condition_desc(
+                desc,
+                current.condition,
+                option.note if option else "",
+                self._known_conditions(),
+                known_notes=[
+                    self._applied_condition_note,
+                    *(o.note for o in self._conditions),
+                ],
+                claim_unmatched=self._previous_note_written(),
+            )
+        return title, desc
+
+    def _rebuild_from_details(self) -> None:
+        """Rewrite the generated title and description parts from the details,
+        after showing the before and after and asking first."""
+        if self._lot is None:
+            return
+        old_title, old_desc = self.title.text(), self.desc.toPlainText()
+        title, desc = self._rebuilt_listing()
+        if (title, desc) == (old_title, old_desc):
+            QMessageBox.information(self, REBUILD_TITLE, REBUILD_CURRENT)
+            return
+        parts = [f"Title now:\n{old_title}", f"Title after rebuild:\n{title}"]
+        if desc != old_desc:
+            parts += [
+                f"Description now:\n{old_desc}",
+                f"Description after rebuild:\n{desc}",
+            ]
+        answer = QMessageBox.question(
+            self,
+            REBUILD_TITLE,
+            "\n\n".join(parts) + "\n\n" + REBUILD_KEEPS,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.title.setText(title)
+        self.desc.setPlainText(desc)
+        self._apply_desc_fields(self.collect())
+        self._apply_condition()
+        self._mark_dirty()
+        self.listing_note.setText(LISTING_REBUILT)
+        self.listing_note.show()
 
     def set_desc_fields(self, fields: list[str]) -> None:
         """Fields written as lines at the top of the description (Settings)."""
@@ -1371,6 +1624,8 @@ class LotForm(QWidget):
             (self.model, source.model),
             (self.caliber, source.caliber),
             (self.barrel_length, source.barrel_length),
+            (self.choke_size, source.choke_size),
+            (self.choke_type, source.choke_type),
             (self.owner, source.owner),
             (self.book_no, source.book_no),
         ):
@@ -1420,14 +1675,6 @@ class LotForm(QWidget):
             self._lot = replace(self._lot, dossier=dossier.validate(packet))
             self._mark_dirty(invalidate_review=False)
 
-    def add_research(self, record: dict) -> None:
-        if self._lot is not None:
-            packet = dossier.validate(self._lot.dossier)
-            packet["research"].append(record)
-            packet["review_approved"] = False
-            packet["research_complete"] = False
-            self.set_dossier(packet)
-
     def add_photos(self, files: list[Path]) -> None:
         self._add_photos(files)
 
@@ -1437,21 +1684,51 @@ class LotForm(QWidget):
         )
         self.duplicate_button.setVisible(count > 0)
 
-    def focus_issue(self, target: str) -> None:
+    def focus_field(self, name: str) -> None:
+        """Scroll to and focus the field an AI check finding names."""
+        key = check_findings.field_key(name, self._custom_fields)
         widgets = {
-            "title": self.title,
-            "condition": self.condition,
             "make": self.make,
             "model": self.model,
-            "photos": self.photo_drop,
+            "caliber": self.caliber,
+            "gun_type": self.gun_type,
+            "serial": self.serial,
+            "year": self.year,
+            "barrel_length": self.barrel_length,
+            "choke_size": self.choke_size,
+            "choke_type": self.choke_type,
+            "title": self.title,
+            "desc": self.desc,
+            "condition": self.condition,
+            "ca_legality": self.ca_legality,
         }
-        if widget := widgets.get(target):
+        widget = widgets.get(key) if key else None
+        if widget is None and key and is_custom_key(key):
+            widget = self._custom_inputs.get(key[len(CUSTOM_PREFIX) :])
+        if widget is not None:
+            self.scroll.ensureWidgetVisible(widget)
+            widget.setFocus()
+
+    def focus_issue(self, target: str) -> None:
+        if widget := self._issue_widgets().get(target):
             self.scroll.ensureWidgetVisible(widget)
             widget.setFocus()
         elif target == "duplicates":
             self.duplicates_requested.emit()
-        else:
-            self.evidence_requested.emit()
+        elif target == "desc":
+            self.focus_field(target)
+
+    def _issue_widgets(self) -> dict[str, QWidget]:
+        """Inputs shared by field highlighting and issue navigation."""
+        return {
+            "title": self.title,
+            "condition": self.condition,
+            "make": self.make,
+            "model": self.model,
+            "choke_size": self.choke_size,
+            "choke_type": self.choke_type,
+            "photos": self.photo_drop,
+        }
 
     def _pick_photos(self) -> None:
         patterns = " ".join(f"*{suffix}" for suffix in PHOTO_SUFFIXES)

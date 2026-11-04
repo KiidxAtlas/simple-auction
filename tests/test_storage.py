@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -119,4 +120,84 @@ def test_failure_after_commit_marker_is_written_still_rolls_back(tmp_path, monke
     with pytest.raises(OSError, match="commit marker"):
         storage.commit({path: b"changed"}, journal)
     assert path.read_bytes() == b"original"
+    assert not journal.exists()
+
+
+def test_partial_cleanup_of_committed_journal_does_not_revert_save(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "old"
+    path.write_bytes(b"original")
+    journal = tmp_path / "journal"
+    real_rmtree = storage.shutil.rmtree
+
+    def partial_rmtree(target, *args, **kwargs):
+        # Simulate cleanup removing the commit marker, then failing mid-way.
+        (Path(target) / "committed").unlink()
+        raise OSError("interrupted cleanup")
+
+    monkeypatch.setattr(storage.shutil, "rmtree", partial_rmtree)
+    storage.commit({path: b"changed"}, journal)  # the save itself succeeded
+    monkeypatch.setattr(storage.shutil, "rmtree", real_rmtree)
+    storage.recover(journal)
+    assert path.read_bytes() == b"changed"
+    assert not journal.exists()
+
+
+def test_partial_recovery_cleanup_does_not_roll_back_later_saves(tmp_path, monkeypatch):
+    path = tmp_path / "old"
+    path.write_bytes(b"changed")
+    journal = tmp_path / "journal"
+    _interrupted(journal, {path: b"original"})
+    real_rmtree = storage.shutil.rmtree
+
+    def partial_rmtree(target, *args, **kwargs):
+        (Path(target) / "0").unlink()
+        raise OSError("interrupted cleanup")
+
+    monkeypatch.setattr(storage.shutil, "rmtree", partial_rmtree)
+    with pytest.raises(OSError, match="interrupted cleanup"):
+        storage.recover(journal)
+    assert path.read_bytes() == b"original"
+    monkeypatch.setattr(storage.shutil, "rmtree", real_rmtree)
+    path.write_bytes(b"newer save")
+    storage.recover(journal)
+    assert path.read_bytes() == b"newer save"
+    assert not journal.exists()
+
+
+def test_cleanup_retry_flushes_manifest_removal_before_discarding_backups(
+    tmp_path, monkeypatch
+):
+    journal = tmp_path / "journal"
+    journal.mkdir()
+    (journal / "manifest.json").write_text("[]")
+    (journal / "committed").write_bytes(b"done")
+    flushed = False
+    real_sync = storage._sync_directory
+    real_rmtree = storage.shutil.rmtree
+
+    def failed_sync(path):
+        raise OSError("directory flush failed")
+
+    monkeypatch.setattr(storage, "_sync_directory", failed_sync)
+    with pytest.raises(OSError, match="directory flush failed"):
+        storage.recover(journal)
+    assert not (journal / "manifest.json").exists()
+    assert (journal / "committed").exists()
+
+    def sync(path):
+        nonlocal flushed
+        real_sync(path)
+        flushed = True
+
+    def discard(path):
+        assert flushed, (
+            "A failed directory flush must be retried before deleting backups"
+        )
+        real_rmtree(path)
+
+    monkeypatch.setattr(storage, "_sync_directory", sync)
+    monkeypatch.setattr(storage.shutil, "rmtree", discard)
+    storage.recover(journal)
     assert not journal.exists()

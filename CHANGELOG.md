@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+## 0.1.23 — 2026-11-04
+
+### Improved
+
+- Separate app, auction and lot actions; expose auction export, spell/AI checks,
+  backup status and recovery in a wrapping catalogue toolbar.
+- Remove the unused Evidence/publication-review cards, dialogs, work queue and
+  publication states without deleting existing saved research data.
+- Highlight missing listing fields directly, with a simpler Needs attention filter
+  for missing titles/conditions and open AI check findings.
+- Automatically capitalize descriptive fields and titles when editing finishes or
+  autosave runs, preserving model codes, serials, measurements and manual prose.
+- Simplify auction spelling with progress, keyboard replacement, temporary
+  Ignore all and a clear completion summary; check descriptive details and custom
+  fields as well as titles/descriptions, including prose beside hyphenated numbers.
+- Make save failures actionable with Retry and copyable Details, accurate unsaved,
+  saving, local and synchronized states, and last-save times within the session.
+- Clarify generated listing text, preview explicit rebuilding from item details,
+  show title overflow counts, and use normal theme text for serial numbers.
+- Surface per-lot version history, readable recovery previews, preserved draft
+  guidance, and a prominent full-backup action without overwriting current work.
+- Keep saved Choke size and Choke type fields together on one row for shotguns,
+  highlighting each blank value in the editor without blocking draft saves.
+- Keep Year beside Barrel length when shotgun fields appear, and include choke
+  size/type in the existing configurable description auto-fill flow.
+- Open sidebar row actions from the keyboard with Shift+F10 or the Menu key.
+- Focus lot research on missing details and evidence-based checks of filled
+  fields, including choke values, instead of generic model history. Possible
+  mismatches are distinguished from unverified details; fields stay unchanged.
+
+### Fixed
+
+- Recovery snapshot and draft-copy exports can be retried after a failed write,
+  without leaving a destination folder that blocks the retry or overwriting
+  an existing export.
+- Lot titles no longer stack auto-filled parts that already occupy their generated
+  position, including serial numbers and CA legality in mixed old/new wording.
+  Opening a lot repairs repeated labelled parts and repeated multi-field blocks;
+  normal autosave persists the correction. Manual text in the middle and ambiguous
+  repetitions of a single unlabelled value are preserved.
+- Save pending lot and shipping edits before applying an in-app update; postpone
+  updates when saving fails or work is still in progress, and report postponed
+  source-update restarts.
+- Prevent interrupted transaction-journal cleanup from rolling back a completed
+  save on the next launch, including cleanup retries after a directory flush fails.
+- Remove stale generated condition wording when switching to a condition with no
+  description note, while retaining unrecognised manual condition text.
+- Require the Quality workflow to pass before building tagged Windows releases.
+
 ## 0.1.22 — 2026-10-27
 
 ### Fixed

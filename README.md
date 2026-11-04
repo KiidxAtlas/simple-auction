@@ -17,14 +17,18 @@ installed; `uv run` selects the project's managed environment.
 
 ## Appearance
 
-The top bar switches between **Catalogue** and **Shipping**. **Settings** sits at
-the top right, beside the sharing status when sharing is on. Short confirmations
-(exports, imports, deletions) appear briefly at the bottom of the window.
+The app bar switches between **Catalogue** and **Shipping**, with connection
+status, Tools and Settings. The separate auction toolbar has **Export auction…**,
+import, **Spell check auction…**, **AI check auction…**, recovery and backup.
+It shows the auction's lot count and the last recorded full backup on this computer.
+The toolbar wraps on smaller windows and is hidden outside Catalogue.
+Short confirmations appear briefly at the bottom of the window.
 
-In the catalogue, the sidebar has **New auction**, an import button for old Excel
-files, and a search box that filters lots by number or title. An amber dot marks
-lots still missing a title or condition; hover a lot to see its full title and
-what it needs. New lots start with a blank Condition. All condition options have
+In the catalogue, the sidebar has **New auction**, import, and search by number
+or title. **Needs attention** filters lots missing a title or condition or with
+open AI check findings. Missing listing fields are highlighted in red directly in
+the editor; there is no separate evidence or publication-approval workflow.
+New lots start with a blank Condition. All condition options have
 empty description notes by default, so even explicitly selecting a condition adds
 nothing to Description. Custom notes in Settings opt into description wording.
 The **None** choice leaves Condition blank. Saved values and description text are
@@ -33,12 +37,21 @@ retained. The lot editor shows the lot's title as its heading, with
 into **Identification**, **Specs & compliance**, and **Listing**. Photos and
 consignment appear beside them on wide windows and below them on narrow ones. Drag
 photos onto the Photos area or use **Add photos…**. The serial lookup sites appear
-as buttons under the Serial # field, whose entered text is bright red. Title sits
-above Condition and CA legality. Title and description are marked **Auto-filled**:
-generated text updates as you type, without waiting for a save, while manual edits
-are preserved. The header holds previous/next
-lot, **New lot** (Ctrl+N), **Research**, and **⋯** with the CSV/Excel export for the
-lot's auction and Delete. Right-click a lot or auction in the sidebar for New lot,
+as buttons under the Serial # field. Normal serial text uses the current theme;
+red is reserved for problems. Title sits above Condition and CA legality.
+Selecting **Shotgun** in Type shows **Choke size** and **Choke type** side by side.
+Each blank value is highlighted separately in the editor.
+Both values are saved with the lot and retained if you switch to another Type.
+Year stays beside Barrel length, above the choke inputs. Choke values join the
+auto-filled description through **Settings → Listing fields**, where each can be
+enabled, disabled, or reordered like other details. They are included by default
+for shotguns; custom layouts and manually edited wording are preserved.
+Visible guidance explains generated text and manual wording. **Rebuild from
+details…** previews changes before applying them; cancellation leaves text alone.
+Over-limit generated titles show the number of excess characters.
+The lot header holds previous/next, **New lot**, **Research**, and **⋯** with
+lot-specific actions including **Version history…** and Delete. Auction export
+lives in the auction toolbar. Right-click a lot or auction in the sidebar for New lot,
 Export and Delete; the sidebar list can also be used with the keyboard (arrows,
 Return to open or close an auction). On narrow windows the editor reflows into one
 column instead of cutting fields off.
@@ -58,8 +71,10 @@ Press **Ctrl+D** (or **⋯ → Duplicate this lot**) to start a new lot from thi
 model, condition and consignment; **Ctrl+G** jumps to the search box, and Enter there
 opens the lot with that number. After deleting lots, **Undo** in the notice brings them
 back (with their photos) for a few seconds. The **Needs attention (N)** chip under the
-search box shows only lots missing a title or condition. **⋯ → Keyboard shortcuts…**
-lists them all.
+search box filters lots missing a title or condition, or with open AI findings.
+**⋯ → Keyboard shortcuts…** lists them all.
+With a sidebar row focused, **Shift+F10** or the **Menu** key opens its context
+menu, including **New lot** for that auction.
 
 Photos are kept to ProxiBid standards: at most 1024×768 and 145 KB, saved as JPEG
 under the usual lot-number names. Larger photos are resized when added, and photos
@@ -152,9 +167,9 @@ your saved Gemini key is kept. Once unlocked, **Remove elevated privileges** app
 in the same section; save afterwards to hide Output again.
 
 Output distinguishes lots with information started from lots whose information
-is filled out. Photos can be added later; publication readiness is a separate
-measure. Blank, untouched lots and deleted lots do not contribute to output.
-Repeated saves of the same lot do not create additional daily output.
+is filled out. Photos can be added later. Blank, untouched lots and deleted lots
+do not contribute to output. Repeated saves of the same lot do not create
+additional daily output.
 
 Use **Settings → Sharing** to connect your computers. Output history travels
 through that connection alongside the catalogue, rather than requiring a
@@ -193,9 +208,12 @@ Explicitly selecting a condition restores its generated title wording and, only
 when its note is non-empty, its description sentence. Empty notes leave existing
 description text unchanged. Saving, reopening, or finishing an unrelated edit does
 not restore deletions.
-Make and model entries capitalize word initials: `remington` becomes `Remington`
-and `sig sauer` becomes `Sig Sauer`. Existing capitalization in model codes such
-as `AR-15` and `M&P` is kept, and serial numbers are not reformatted.
+Make, model, caliber, type, choke details, owner and title capitalize word initials
+when you finish editing or autosave runs: `remington` becomes `Remington` and
+`sig sauer` becomes `Sig Sauer`. Existing capitalization in codes such as `AR-15`
+and `M&P`, and names such as `McMillan`, is kept. Serial numbers, book numbers,
+measurements, custom fields and description paragraphs are not reformatted;
+serials embedded in titles retain their original spelling and case.
 
 The lot editor aligns Identification and Listing in equal-sized cards on wide
 windows, with Photos below Identification, and stacks the cards on narrow ones.
@@ -203,8 +221,9 @@ windows, with Photos below Identification, and stacks the cards on narrow ones.
 always visible in Identification, and **CA legality** sits beside Condition in
 Listing. Collapsing Consignment never clears its fields. Serial lookup
 sources appear below the serial field once a serial is entered. **Photo tools**
-beside Add photos includes phone intake; evidence and publication review remain
-in the lot's **⋯** menu. Duplicate warnings still appear when relevant.
+beside Add photos includes phone intake. Duplicate warnings still appear when
+relevant. Saved research packets remain in existing lot data and backups, but
+their unused evidence/publication-review controls are no longer shown.
 Scrolling over a closed dropdown scrolls the page rather than changing the
 selected value. Click to open the dropdown when you want to choose an option;
 normal keyboard navigation and scrolling inside an open list remain available.
@@ -233,7 +252,7 @@ can be added there through the menu. No text is sent to a spelling service.
 Numeric-only fields, passwords, URLs, API keys, and shipping identifiers are excluded.
 This is spelling assistance, not grammar checking or automatic rewriting.
 
-## Identification, research and publication review
+## Identification and research
 
 - Once a serial is entered, lookup links appear directly below its field and are
   clickable without a menu or disclosure button. Clearing the serial hides them.
@@ -245,47 +264,33 @@ This is spelling assistance, not grammar checking or automatic rewriting.
   as do custom URL templates containing `{serial}`. Colt does not support URL
   prefill: its link copies the serial for pasting. Browning is a dating guide,
   not a serial-entry form.
-- **Evidence & publication review…** (beside consignment or in the lot's **⋯**
-  menu) stores identification status, dated source links, year/range estimates,
-  uncertainty notes, and supporting photos or PDFs. Attachments are embedded in
-  the lot's packet, so they travel with standalone saves, sharing and backups.
-  Each attachment is limited to 2 MiB and the complete packet to 12 MiB.
-  Different date estimates remain separate and are flagged for review; recording
-  evidence does not change the lot's year or claim legal eligibility.
-- **Research** requests a brief identification note, key facts, and what to verify
-  next, rather than a full history or price report. Ask a follow-up for more
-  detail. The latest answer is shown in full; **Show earlier answers** and
-  **Show sources** reveal conversation history and references on demand.
+- **Research** targets the current entry's missing catalogue details and asks for
+  evidence-based checks of values already entered, including choke details.
+  Answers prioritize **Field checks**, **Useful findings**, and **Verify next**:
+  possible mistakes should name the field, its current value, the conflicting
+  evidence, and what to verify. Unconfirmed values are not treated as errors,
+  and research never changes fields automatically. Generic history and prices
+  are omitted unless requested; ask a follow-up for more detail. AI output still
+  needs staff verification. The latest answer is shown in full; **Show earlier
+  answers** and **Show sources** reveal history and references on demand.
   **Include photos in research** sits above **Research tools** and starts off
   for each lot. **Identify from photos…** is directly beside Research tools;
   that separate action still asks for permission before sending photos.
   **Research tools** expands auto-fill and comparable searches. The photo-sharing
   checkbox stays visible, without an additional disclosure line beneath it.
-  **Save to packet** appears for a completed answer and retains its full text and
-  sources, even when references or earlier answers are collapsed. Partial,
-  stopped and failed answers cannot be captured. The packet's Research tab also
-  records staff notes and unanswered consignor questions.
 - **Find comparables** starts a separate search without serials, photos, free-text
-  descriptions or prior chat history. Verify results, then record them in the
-  packet's **Comparable sales** tab. Sold results and asking prices are separate;
-  record currency, sale date, buyer's-premium treatment and condition differences.
+  descriptions or prior chat history. Sold results and asking prices are separate;
+  verify currency, sale date, buyer's-premium treatment and condition differences.
   This workflow does not automatically appraise the lot.
 - **Identify photos** explicitly asks before sending catalogue details and photos
   to Google Gemini (requires a configured API key and internet access). Review the
   suggested fields against the reference photos before applying them. Existing
   values are not selected for replacement by default. Ambiguous serial characters
   must be checked by a person, not guessed.
-- **Tools → Ready to publish — work queue…** lists missing identification, photos,
-  unfinished research, unanswered questions, date conflicts and pending listing
-  approval. Double-click an issue to open its lot at the relevant field or review
-  dialog. The photo checklist is an explicit staff review, including categories
-  that are not applicable; it is not an automatic image-quality judgment.
 - Matching make/serial entries show a duplicate/relisting review button. Open the
   earlier lot, keep the entries separate with an explanation, or mark a relisting
-  and reuse its research. Reused evidence is unverified until reviewed again.
+  and reuse its research. Reused research is unverified.
   This is a warning, never a hard block: serials are not globally unique.
-- Editing listing text clears listing approval. Changing identification clears
-  identification/research approval; changing photos resets their review checklist.
 
 ## Phone photo intake
 
@@ -310,22 +315,86 @@ to AI until a separate research/identification request is explicitly made.
 
 ## Guided auction spell check
 
-Open any lot in the auction, then click **Spell check auction…** in the top bar.
+Open any lot in the auction, then click **Spell check…** in the auction toolbar.
 The current lot must save successfully before review starts. The review checks
-saved **titles and descriptions** across that auction using the same offline
-English and personal dictionaries as the editor. Serial tokens are excluded even
-when embedded in titles/descriptions, including alphabetic serials. Identifier
-fields, photos, and research packets are not rewritten. Replacements that would
-exceed the title's 100-character limit are refused, not silently shortened.
+saved **titles, descriptions, make, model, caliber, type, barrel length, shotgun
+choke details and configured custom fields** across that auction using the same
+offline English and personal dictionaries as the editor. Serial tokens are
+excluded even when embedded in listing text, including alphabetic serials. Serial,
+owner and book-number fields, photos, and saved research are not rewritten.
+Corrections to detail fields also update their generated title and description
+parts through the existing listing settings, preserving manual edits and deletions.
+Replacements that would exceed the title's 100-character limit are refused, not
+silently shortened.
 
 Each finding shows its lot, field, highlighted word and surrounding text. Choose
 a suggested word (or type your own), then **Replace** to save just that occurrence.
-**Skip** leaves only that occurrence alone; **Add to dictionary** saves the word
-to this computer's personal dictionary and leaves the lot unchanged. There is no
-automatic correction or Replace all. **Close** ends the review; replacements
-already saved remain saved. A changed or deleted lot is rejected rather than
-overwritten: close and reopen spell check to review fresh data. Shared saves use
-the host's existing conflict checks and do not fall back to writing a local copy.
+**Skip** leaves only that occurrence alone. **Ignore all** skips that word for
+the rest of this check without changing entries or the personal dictionary.
+**Add to dictionary** remembers it on this computer and leaves the lot unchanged.
+The replacement box is preselected; Enter replaces the occurrence. Empty or
+unchanged replacements are disabled. Progress and a completion summary show what
+was checked and how many replacements were saved. There is no automatic correction
+or Replace all. **Close** ends the check; replacements already saved remain saved.
+A changed or deleted lot is rejected rather than overwritten: close and reopen
+spell check to check fresh data. Shared saves use the host's existing conflict
+checks and do not fall back to writing a local copy. Spelling is dictionary-based,
+not grammar or factual checking; specialist terms may need a personal dictionary.
+
+## AI auction check
+
+Open a lot in the auction and click **AI check auction…** in the top bar, or
+right-click an auction in the sidebar and choose **Check lots with AI…**. The
+current lot must save first. Click **Check N lots** to have Gemini review every
+lot against the house listing standards: a title, condition, make and model;
+title and description lines that agree with the fields (for example a title
+naming a different caliber than the Caliber field); details that are factually
+wrong or contradict each other (a model the make never made, C&R eligible on a
+gun under 50 years old); calibers that are malformed, don't exist, weren't made
+for the model or don't fit the Type (a gauge on a rifle or handgun); plausible
+years and barrel lengths with units; and spelling (British or American).
+Shotguns — a Type naming a shotgun, or a gauge such as `12 GA` in Caliber — must
+say in the description whether the chokes are removable or fixed, and name a
+fixed choke (each barrel's, for a double).
+
+Gemini also flags possible legality concerns that a lot's own details show,
+under the field **Legality**: for lots marked Legal for CA or with no CA
+legality set, the California handgun roster, assault-weapon features, magazines
+over 10 rounds and other CA-restricted items (.50 BMG rifles, unserialized
+guns, multiburst triggers and similar); and, whatever the CA setting, federal
+NFA items (suppressors, short-barreled rifles and shotguns, machine guns,
+destructive devices, "any other weapons") and altered serial numbers. These are
+prompts to verify, not legal rulings, and only federal and California rules are
+considered.
+
+It uses the same Gemini API key as research. Each lot's text details and CA
+legality setting go to Google Gemini, 20 lots per request, one request at a
+time; photos, owner and book # are not sent, and Google Search is not used. A
+lot Gemini leaves out of its answer is retried once.
+
+Results list every lot with its problems (field, problem, suggestion), **No
+problems found**, or **Not checked**. Tick **Only lots with problems** to narrow
+the list, and double-click a lot or a problem to open the lot. Gemini can be
+wrong, so verify each finding. **Stop** ends the check and keeps the results so
+far; closing the window also stops it. A rate limit or connection error ends the
+check, keeps the results for lots already checked, and names the problem.
+
+The check itself never changes lots. Select a problem and click **Accept fix**
+to save its suggestion into the lot's Make, Model, Caliber, Type, Serial number,
+Year, Barrel length or custom field; the title's generated parts and the
+description's field lines update as they would in the editor, and the save uses
+the same checks as spell check. Title, description, condition and legality
+findings, and suggestions with a `[placeholder]`, are fixed in the lot itself.
+**Dismiss** hides a finding you don't agree with; tick **Show accepted and
+dismissed** to see them again.
+
+The latest check of each auction is saved on this computer as
+`<auction> ai check.json` in the data folder beside the lot details, so the
+window reopens with its findings without asking Gemini again. **Check again**
+replaces them; a finding you dismissed or accepted stays that way if Gemini
+reports it again for an unchanged lot. Findings for a lot edited since the check
+are marked as changed and can only be dismissed until you check again; those
+for deleted lots are dropped.
 
 ## Full backups and consignor review sheets
 
@@ -460,8 +529,19 @@ An export commits its CSV and progress together, with rollback on write failure.
 
 ## Saving and recovery
 
+The lot header distinguishes **Unsaved changes**, **Saving…**, **Saved on this
+computer**, offline pending synchronization, and **Synced with host**. Save errors
+keep edits open and expose **Retry** and copyable **Details**, including the log
+location. Workbook access failures retry automatically; other failures offer an
+explicit retry. The last successful save time is shown when available in this session.
+Do not quit while edits remain unsaved.
+
+Use the lot's **⋯ → Version history…** for its saved revisions. Recovery remains
+non-destructive: review or export a snapshot, then copy wanted text or photos back.
+**Recover deleted items…** and **Back up now…** are also in the catalogue toolbar.
+
 **Tools → Recover deleted items…** retains deleted catalogue lots and auctions,
-including saved lot details, evidence packets and photos, across app restarts.
+including saved lot details, research data and photos, across app restarts.
 Choose the shared host history or this computer's standalone history. **Restore
 deleted items** restores an entire deletion only if none of its lot numbers (or
 the deleted auction number) has been reused; it never overwrites current work.
@@ -555,3 +635,13 @@ replaces the app.
 the new commits on GitHub; **Update & Restart** runs a fast-forward-only
 `git pull` and `uv sync`, then restarts. Local edits are never overwritten.
 By hand: `git pull && uv sync`.
+
+Both in-app update paths save pending lot and shipping edits before applying an
+update. If saving fails or another operation is busy, the update is postponed;
+resolve that issue and try again. If a source update cannot close the app safely,
+it reports that restarting was postponed instead of silently discarding edits.
+
+Before updating an important catalogue, use **Tools → Back up / restore…** on
+the host and keep the backup outside the working folders. Update checks and
+regression tests reduce risk, but do not replace backups or guarantee against
+disk failure, interrupted dependency installation, or every future regression.

@@ -8,6 +8,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).parents[1]
 
 
@@ -81,3 +83,27 @@ def test_release_check_rejects_wrong_tag() -> None:
     )
     assert result.returncode != 0
     assert "does not match" in (result.stderr + result.stdout)
+
+
+def test_release_build_requires_quality_workflow() -> None:
+    """Tagged installers are built only after the same-revision Quality gate passes."""
+
+    def load(name: str) -> dict:
+        # BaseLoader keeps keys such as ``on`` as strings instead of booleans.
+        text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        return yaml.load(text, Loader=yaml.BaseLoader)
+
+    quality = load("quality.yml")
+    release = load("release-desktop.yml")
+
+    triggers = quality["on"]
+    assert "workflow_call" in triggers
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["pull_request"]["branches"] == ["main"]
+    assert "cancel-in-progress" in quality["concurrency"]
+    assert "refs/tags/" in quality["concurrency"]["cancel-in-progress"]
+
+    gate = release["jobs"]["quality"]
+    assert gate["uses"] == "./.github/workflows/quality.yml"
+    assert release["jobs"]["build-windows"]["needs"] == ["quality"]
+    assert "build-windows" in release["jobs"]["publish-release"]["needs"]

@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from simple_auction.models import Lot
@@ -13,6 +15,7 @@ from simple_auction.services.listing import (
     apply_condition,
     condition_desc,
     condition_title,
+    title_case_name,
     untrimmed_title_length,
 )
 
@@ -173,3 +176,76 @@ def test_all_default_conditions_add_no_description_text(option):
         assert out.condition == option.name
         assert out.desc == description
         assert out.title == f"Rifle - {option.name}"
+
+
+def test_switching_to_empty_note_removes_old_generated_line():
+    options = [ConditionOption("Good", "Fine note."), ConditionOption("As Is", "")]
+    lot = apply_condition(
+        Lot(1, title="Colt", desc="Blued.", condition="Good"), options
+    )
+    assert "Condition: Good. Fine note." in lot.desc
+    out = apply_condition(replace(lot, condition="As Is"), options)
+    assert out.desc == "Blued."
+    assert apply_condition(out, options) == out
+
+
+def test_manual_condition_line_is_not_rewritten_on_repeated_sync():
+    options = [
+        ConditionOption("Good", "Fine note."),
+        ConditionOption("Excellent", "Sharp."),
+    ]
+    desc = "Blued.\n\nCondition: Good. Fine note.\n\nCondition: Good. Staff saw rust on the bore."
+    once = apply_condition(
+        Lot(1, title="Colt", desc=desc, condition="Excellent"), options
+    )
+    assert once.desc == (
+        "Blued.\n\nCondition: Excellent. Sharp.\n\nCondition: Good. Staff saw rust on the bore."
+    )
+    assert apply_condition(once, options) == once
+
+
+def test_unfamiliar_first_line_kept_when_previous_note_was_empty():
+    manual = "Condition: Good. Personally inspected by owner."
+    desc = f"Make: Remington\n\n{manual}"
+    out = condition_desc(desc, "Good", NOTE["Good"], KNOWN, claim_unmatched=False)
+    assert out.count(manual) == 1
+    assert out.count(f"Condition: Good. {NOTE['Good']}") == 1
+    # Repeating the same switch does not stack another generated sentence.
+    again = condition_desc(out, "Good", NOTE["Good"], KNOWN, claim_unmatched=False)
+    assert again == out
+
+
+def test_unfamiliar_first_line_not_claimed_beside_recognised_generated_line():
+    manual = "Condition: Good. Personally inspected by owner."
+    generated = f"Condition: Good. {NOTE['Good']}"
+    desc = f"Make: Remington\n\n{manual}\n\n{generated}"
+    out = condition_desc(desc, "Excellent", NOTE["Excellent"], KNOWN)
+    assert out.count(manual) == 1
+    assert f"Condition: Excellent. {NOTE['Excellent']}" in out
+    assert NOTE["Good"] not in out
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("owner's", "Owner's"),
+        ("o'neil", "O'neil"),
+        ("AR-15", "AR-15"),
+        ("ACP", "ACP"),
+        ("McMillan", "McMillan"),
+        ("9mm", "9mm"),
+        ("18.5in", "18.5in"),
+        ('18" barrel', '18" Barrel'),
+        ("  smith & wesson  ", "Smith & Wesson"),
+    ],
+)
+def test_title_case_keeps_codes_measurements_and_apostrophes(value, expected):
+    assert title_case_name(value) == expected
+
+
+def test_title_case_protects_serial_only_as_a_whole_token():
+    assert title_case_name("colt ab12c", preserve=["ab12c"]) == "Colt ab12c"
+    # A shorter protected text is not a match inside a longer token.
+    assert title_case_name("colt ab12c", preserve=["ab12"]) == "Colt Ab12c"
+    # An empty serial protects nothing.
+    assert title_case_name("colt ab12c", preserve=[""]) == "Colt Ab12c"

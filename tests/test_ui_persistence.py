@@ -170,11 +170,11 @@ def test_create_edit_flush_navigate_and_delete_work_end_to_end(window, monkeypat
     assert window.form.is_dirty()
     assert window.flush()
     assert not window.form.is_dirty()
-    assert excel.load_auction(window._path(auction_no))[0].title == "First lot"
+    assert excel.load_auction(window._path(auction_no))[0].title == "First Lot"
     window.create_lot(auction_no)
     assert window.lot_no != lot_no
     window.open_lot(auction_no, lot_no)
-    assert window.form.title.text() == "First lot"
+    assert window.form.title.text() == "First Lot"
     monkeypatch.setattr(window, "_confirm_delete", lambda what: True)
     window.delete_items([(auction_no, lot_no)])
     assert window.auction_no is None
@@ -196,7 +196,7 @@ def test_failed_save_preserves_dirty_form_and_reports_actual_error(window, monke
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args[1:]))
     assert not window._leave_lot()
     assert window.form.is_dirty()
-    assert window.form.title.text() == "Unsaved changes"
+    assert window.form.title.text() == "Unsaved Changes"
     assert window._path(window.auction_no).read_bytes() == before
     assert not window._io_busy and window.isEnabled()
     assert messages[-1][0] == strings.ERROR_TITLE
@@ -213,19 +213,19 @@ def test_save_while_typing_in_a_field_does_not_duplicate_title_text(window):
     form.title.setText("Nice gun")
     form._apply_title_fields()
     assert window.flush()
-    assert form.title.text() == "Colt Nice gun"
+    assert form.title.text() == "Colt Nice Gun"
     window.activateWindow()
     form.model.setFocus()
     QApplication.processEvents()
     QTest.keyClicks(form.model, "Python")
     assert window.flush()  # autosave while Model still has focus
     saved = excel.load_auction(window._path(auction_no))[0]
-    assert saved.title == "Colt Python Nice gun"
+    assert saved.title == "Colt Python Nice Gun"
     window._autosave.stop()
     window.create_lot(auction_no)
     window._autosave.stop()
     window.open_lot(auction_no, lot_no)
-    assert form.title.text() == "Colt Python Nice gun"
+    assert form.title.text() == "Colt Python Nice Gun"
 
 
 def test_edits_made_while_saving_stay_unsaved(window, monkeypatch):
@@ -412,3 +412,35 @@ def test_condition_yaml_replacement_reloads_percentage_choices(window):
     assert page.form.condition.findText("Custom") >= 0
     assert page.form.condition.findText("Fair") >= 0
     assert page.form.condition.findText("Good") == -1
+
+
+def test_opening_a_saved_lot_repairs_generated_duplicates_and_persists_them(window):
+    window.create_auction()
+    auction_no, lot_no = window.auction_no, window.lot_no
+    assert window.flush()
+    lot = Lot(
+        lot_no,
+        title="Echo echo SN: A1 SN: A1 LEGAL FOR CA LEGAL FOR CA",
+        serial="A1",
+        ca_legality="Legal for CA",
+        title_fields=list(window.config.title_fields),
+    )
+    catalogue.save(
+        window._path(auction_no),
+        window._details(auction_no),
+        window._images_dir(auction_no),
+        lot,
+    )
+    window.form.mark_saved()
+    window.create_lot(auction_no)
+    window.open_lot(auction_no, lot_no)
+    assert window.form.title.text() == "Echo echo SN: A1 LEGAL FOR CA"
+    assert window.form.is_dirty()
+    assert window.flush()
+    saved = catalogue.load(window._path(auction_no), window._details(auction_no))[0]
+    assert saved.title == "Echo Echo SN: A1 LEGAL FOR CA"
+    assert (saved.serial, saved.ca_legality) == ("A1", "Legal for CA")
+    window.create_lot(auction_no)
+    window.open_lot(auction_no, lot_no)
+    assert window.form.title.text() == saved.title
+    assert not window.form.is_dirty()

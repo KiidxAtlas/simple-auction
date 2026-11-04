@@ -38,6 +38,8 @@ FIELD_LABELS = {
     "model": strings.MODEL,
     "caliber": strings.CALIBER,
     "gun_type": strings.GUN_TYPE,
+    "choke_size": strings.CHOKE_SIZE,
+    "choke_type": strings.CHOKE_TYPE,
     "owner": strings.OWNER,
     "book_no": strings.BOOK_NO,
 }

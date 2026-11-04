@@ -300,7 +300,7 @@ class OutputPage(QScrollArea):
         recent_layout.addStretch(1)
         layout.addLayout(
             self._pair(
-                self._section("Ready to publish", catalogue),
+                self._section("Catalogue completeness", catalogue),
                 self._section("Latest information filled", recent_box),
             )
         )
@@ -364,7 +364,7 @@ class OutputPage(QScrollArea):
         )
         detail.addWidget(self._section("Daily history", self.days))
         self.auctions = self._table(
-            ["Auction", "Information filled", "Lots now", "Ready now", "Progress"]
+            ["Auction", "Information filled", "Lots now", "Complete now", "Progress"]
         )
         self.types = self._table(["Type", "Information filled"])
         detail.addLayout(
@@ -585,7 +585,7 @@ class OutputPage(QScrollArea):
             share = pipeline.ready / pipeline.total if pipeline.total else 0
             self.ready_value.setText(f"{pipeline.ready} of {pipeline.total} lots")
             self.ready_note.setText(
-                f"{share:.0%} ready, photos included · "
+                f"{share:.0%} complete, photos included · "
                 f"{pipeline.total - pipeline.ready} still need work across "
                 f"{strings.count(len(pipeline.auctions), 'auction')}"
             )

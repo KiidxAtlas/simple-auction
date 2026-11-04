@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -68,12 +69,19 @@ class SourceApplyThread(QThread):
 class SourceUpdateDialog(QDialog):
     restart_requested = Signal()
 
-    def __init__(self, root: Path, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        parent: QWidget | None = None,
+        *,
+        before_update: Callable[[], bool] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.UPDATES_TITLE)
         self.resize(520, 420)
         self.setModal(True)
         self._root = root
+        self._before_update = before_update
         self._threads: list[QThread] = []
         self._update_btn: QPushButton | None = None
 
@@ -166,6 +174,8 @@ class SourceUpdateDialog(QDialog):
         layout.addLayout(row)
 
     def _apply(self) -> None:
+        if self._before_update is not None and not self._before_update():
+            return
         if self._update_btn is not None:
             self._update_btn.setEnabled(False)
             self._update_btn.setText(strings.SOURCE_UPDATING)

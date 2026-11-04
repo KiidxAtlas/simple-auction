@@ -146,7 +146,7 @@ def test_editor_does_not_put_back_deleted_generated_text(app):
     form.title.setText("Nice gun")
     form.condition.setCurrentIndex(form.condition.findText("Good"))
     form._apply_title_fields()
-    assert form.title.text() == "Colt Python Nice gun Good Condition"
+    assert form.title.text() == "Colt Python Nice Gun Good Condition"
     assert form.desc.toPlainText().startswith("Make: Colt\nModel: Python\n\n")
     assert "Condition: Good." in form.desc.toPlainText()
     # Delete the make and condition from the title, and the Make line and
@@ -155,19 +155,19 @@ def test_editor_does_not_put_back_deleted_generated_text(app):
     form.title.editingFinished.emit()
     form.desc.setPlainText("Model: Python\n\nBlued.")
     form._apply_title_fields()  # e.g. finishing another field
-    assert form.title.text() == "Python Nice gun"
+    assert form.title.text() == "Python Nice Gun"
     assert form.desc.toPlainText() == "Model: Python\n\nBlued."
     saved = form.collect_for_save()
-    assert saved.title == "Python Nice gun"
+    assert saved.title == "Python Nice Gun"
     reopened = LotForm()
     reopened.load(saved, 41000)
     reopened._apply_title_fields()
-    assert reopened.title.text() == "Python Nice gun"
+    assert reopened.title.text() == "Python Nice Gun"
     assert reopened.desc.toPlainText() == "Model: Python\n\nBlued."
     # Changed title fields still update, but deleted description text stays gone.
     form.make.setText("Ruger")
     form._apply_title_fields()
-    assert form.title.text() == "Ruger Python Nice gun"
+    assert form.title.text() == "Ruger Python Nice Gun"
     assert form.desc.toPlainText() == "Model: Python\n\nBlued."
     for f in (form, reopened):
         f.mark_saved()
