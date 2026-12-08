@@ -10,6 +10,9 @@ if not getattr(sys, "frozen", False):
 def main() -> int:
     from simple_auction.__main__ import main as run_app
 
+    # Release CI exercises the frozen entry point without opening user data.
+    if sys.argv[1:] == ["--check-startup"]:
+        return 0
     return run_app()
 
 

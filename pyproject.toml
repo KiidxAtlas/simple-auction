@@ -1,12 +1,13 @@
 [project]
 name = "simple-auction"
-version = "0.2.0"
+version = "0.2.1"
 description = "Desktop app for cataloguing auction lots into Excel, with photos, serial lookups and research."
 readme = "README.md"
 authors = [{ name = "Atlas", email = "KiidxAtlas@users.noreply.github.com" }]
 requires-python = ">=3.14"
 dependencies = [
     "google-genai>=2.29.0",
+    "httpx>=0.28.1,<1",
     "keyring>=25.7.0",
     "openpyxl>=3.1.5",
     "pillow>=12.3.0",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — 2026-12-08
+
+### Fixed
+
+- Bundle the required `httpx` dependency so the Windows app opens after installation.
+- Check that the packaged Windows executable starts before publishing a release.
+
 ## 0.2.0 — 2026-12-08
 
 ### Added

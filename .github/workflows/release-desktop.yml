@@ -39,6 +39,18 @@ jobs:
       - name: Build EXE
         run: python scripts/build_standalone.py
 
+      - name: Smoke-test frozen startup imports
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath (Resolve-Path 'dist/SimpleAuction/SimpleAuction.exe') -ArgumentList '--check-startup' -PassThru
+          if (-not $app.WaitForExit(30000)) {
+            Stop-Process -Id $app.Id -ErrorAction SilentlyContinue
+            throw 'Frozen startup check timed out.'
+          }
+          if ($app.ExitCode -ne 0) {
+            throw "Frozen startup check exited with code $($app.ExitCode)."
+          }
+
       - name: Install Inno Setup
         shell: pwsh
         run: |

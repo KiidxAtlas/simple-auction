@@ -954,10 +954,11 @@ wheels = [
 
 [[package]]
 name = "simple-auction"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "google-genai" },
+    { name = "httpx" },
     { name = "keyring" },
     { name = "openpyxl" },
     { name = "pillow" },
@@ -983,6 +984,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "google-genai", specifier = ">=2.29.0" },
+    { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "keyring", specifier = ">=25.7.0" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pillow", specifier = ">=12.3.0" },
