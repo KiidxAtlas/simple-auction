@@ -293,15 +293,25 @@ def test_dialog_reviews_and_retains_only_accepted_photos(app, monkeypatch):
         assert dialog.received.count() == 2
         discarded = dialog.received.item(1).data(Qt.ItemDataRole.UserRole)
         dialog.received.item(1).setCheckState(Qt.CheckState.Unchecked)
-        dialog.accept()
-        assert dialog.result() == QDialog.DialogCode.Accepted
+        # The next upload received a success response, but the UI hasn't polled.
+        assert upload(dialog._session, shot="opposite")[0] == 201
+        late_photo = dialog._session.photos[-1].path
+        assert dialog.received.count() == 2
+        dialog.add_button.click()
+        assert dialog.isVisible()
+        assert dialog.received.count() == 3
+        assert late_photo.exists()
         assert not dialog._session.active
-        assert len(dialog.photos) == 1 and dialog.photos[0].exists()
+        dialog.add_button.click()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert len(dialog.photos) == 2 and late_photo in dialog.photos
+        assert all(path.exists() for path in dialog.photos)
         assert not discarded.exists()
         assert not dialog.link.text()
         retained = dialog.photos[0]
         dialog.cleanup_photos()
         assert not retained.exists()
+        assert not late_photo.exists()
         assert dialog.photos == []
     finally:
         dialog.deleteLater()

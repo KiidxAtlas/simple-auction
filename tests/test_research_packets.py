@@ -1,10 +1,12 @@
 """Research answers, sources and reviewed identification, without external AI calls."""
 
 from pathlib import Path
+from threading import Event
 
 import pytest
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QImage
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from simple_auction.models import Lot
@@ -16,7 +18,9 @@ from simple_auction.services.research import (
 )
 from simple_auction.ui import strings
 from simple_auction.ui.autofill_dialog import AutofillDialog
+from simple_auction.ui.background import run_io
 from simple_auction.ui.components import research_panel as panel_module
+from simple_auction.ui.components.lot_form import LotForm
 from simple_auction.ui.components.research_panel import ResearchPanel
 
 
@@ -195,6 +199,86 @@ def test_review_shows_photo_current_value_and_requires_overwrite_opt_in(app, tmp
     dialog.reject()
     assert lot.make == "Existing" and lot.serial == "O123"
     dialog.deleteLater()
+
+
+@pytest.mark.parametrize(
+    ("edited_year", "expected"),
+    [
+        ("197", 1965),
+        ("about 1970", 1965),
+        ("²²²²", 1965),
+        ("19700", 1965),
+        (" 1970 ", 1970),
+    ],
+)
+def test_reviewed_year_cannot_replace_existing_year_with_invalid_text(
+    app, edited_year, expected
+):
+    lot = Lot(2, year=1965)
+    dialog = AutofillDialog({"year": "1971", "make": "Example"}, lot, [])
+    form = LotForm()
+    form.load(lot, 1000)
+    try:
+        check, edit = dialog.rows["year"]
+        check.setChecked(True)
+        edit.setText(edited_year)
+        valid = expected != lot.year
+        assert dialog.fill_button.isEnabled() == valid
+        if valid:
+            assert dialog.selected()["year"] == "1970"
+        else:
+            assert "year" not in dialog.selected()
+            check.setChecked(False)
+            assert dialog.fill_button.isEnabled()
+            assert dialog.selected() == {"make": "Example"}
+        # The form also protects against unvalidated signal payloads.
+        form.apply_autofill({"year": edited_year, "make": "Example"})
+        assert form.collect().year == expected
+        assert form.collect().make == "Example"
+    finally:
+        dialog.deleteLater()
+        form.deleteLater()
+
+
+@pytest.mark.parametrize("switch_lots", [False, True])
+def test_autofill_review_does_not_block_catalogue_io(panel, switch_lots):
+    panel.show()
+    panel.autofill()
+    applied = []
+    panel.apply_requested.connect(applied.append)
+    job = panel._job
+    release_worker = Event()
+
+    def deliver_reply():
+        job.filled.emit({"caliber": ".357"})
+        job.finished.emit()
+        release_worker.set()
+
+    def close_stuck_review():
+        if dialog := panel.findChild(AutofillDialog):
+            dialog.reject()
+
+    # Escape from a nested modal loop on regression instead of hanging pytest.
+    watchdog = QTimer(panel)
+    watchdog.setSingleShot(True)
+    watchdog.timeout.connect(close_stuck_review)
+    watchdog.start(1500)
+    QTimer.singleShot(0, deliver_reply)
+    try:
+        assert run_io(panel, "Saving…", lambda: release_worker.wait(2))
+        dialog = panel.findChild(AutofillDialog)
+        assert dialog is not None and dialog.isVisible()
+        assert applied == []
+        if switch_lots:
+            panel.reset(13)
+            assert not dialog.isVisible()
+            assert applied == []
+        else:
+            QTest.mouseClick(dialog.fill_button, Qt.MouseButton.LeftButton)
+            assert applied == [{"caliber": ".357"}]
+    finally:
+        watchdog.stop()
+        panel.close()
 
 
 def test_reading_controls_keep_full_answers_and_show_collapsed_sources(panel, app):

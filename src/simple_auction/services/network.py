@@ -532,15 +532,31 @@ class Database:
         )
 
     def _publish_pending_photos(self):
-        with self.connect() as db:
-            for auction, lot, raw in db.execute(
-                "SELECT auction,lot,data FROM photo_publications"
-            ).fetchall():
-                self._publish_photos(auction, json.loads(raw))
-                db.execute(
-                    "DELETE FROM photo_publications WHERE auction=? AND lot=?",
-                    (auction, lot),
-                )
+        pending = 0
+        try:
+            with self.connect() as db:
+                for auction, lot, raw in db.execute(
+                    "SELECT auction,lot,data FROM photo_publications"
+                ).fetchall():
+                    try:
+                        self._publish_photos(auction, json.loads(raw))
+                    except OSError, ValueError:
+                        pending += 1
+                        log.warning(
+                            "Photo folder update still pending for auction %s lot %s",
+                            auction,
+                            lot,
+                            exc_info=True,
+                        )
+                        continue
+                    db.execute(
+                        "DELETE FROM photo_publications WHERE auction=? AND lot=?",
+                        (auction, lot),
+                    )
+        except sqlite3.Error:
+            log.warning("Could not finish pending photo folder updates", exc_info=True)
+            return max(1, pending)
+        return pending
 
     def _publish_photos(self, auction, record):
         """Maintain user-facing copies; immutable shared assets remain authoritative."""
@@ -568,14 +584,10 @@ class Database:
         # Keep publication serialized with saves, but only publish committed data.
         with self.lock:
             result = self._dispatch(op, args)
-            try:
-                self._publish_pending_photos()
-            except OSError as e:
-                raise NetworkError(
-                    f"The catalogue was saved, but its photo folder could not be "
-                    f"updated: {e}. Check disk space and folder permissions, then "
-                    f"reopen the host to rebuild the photo copies."
-                ) from e
+            pending = self._publish_pending_photos()
+            if op == "snapshot":
+                result["photo_publication_pending"] = pending
+                result["atomic_local_copy"] = True
             return result
 
     def _dispatch(self, op, args):
@@ -671,23 +683,47 @@ class Database:
                     raise Conflict(
                         "Someone else changed this lot. Your edits have been kept; reload the lot before saving again."
                     )
-                for photo in photos:
-                    digest = photo["hash"]
-                    path = self.asset(digest)
-                    if "data" in photo:
-                        raw = base64.b64decode(photo["data"], validate=True)
-                        if self.store_photo(raw) != digest:
-                            raise ValueError(
-                                "Photo identity does not match its contents"
-                            )
-                    elif not path.is_file():
-                        raise ValueError("Photo is missing from the host")
+                self._receive_photos(photos)
                 if old != updated:
                     self._archive_recovery(db, "revision", auction, [old])
                     self.put(db, "lot", key, updated)
                 self._queue_photos(db, auction, updated)
                 self._set_output(db, auction, lot)
                 return updated
+            if op == "copy_local_lot":
+                auction = number(args["auction"])
+                lot = validated_lot(args["lot"])
+                key = f"{auction}/{lot.lot_number}"
+                token = args["copy"]
+                if not isinstance(token, str) or not re.fullmatch(
+                    r"[a-f0-9]{32}", token
+                ):
+                    raise ValueError("Invalid auction copy identity")
+                receipt = f"copy:{token}:{key}"
+                row = db.execute(
+                    "SELECT value FROM meta WHERE key=?", (receipt,)
+                ).fetchone()
+                if row:
+                    return row[0] == "1"
+                added = self.get(db, "lot", key) is None
+                if added:
+                    photos = args["photos"]
+                    if not isinstance(photos, list) or len(photos) > PHOTO_LIMIT:
+                        raise ValueError("Too many photos")
+                    self._receive_photos(photos)
+                    updated = {
+                        **lot_data(lot),
+                        "photos": [photo["hash"] for photo in photos],
+                    }
+                    if self.get(db, "auction", auction) is None:
+                        self.put(db, "auction", auction, {"number": auction})
+                    self.put(db, "lot", key, updated)
+                    self._set_output(db, auction, lot)
+                    self._queue_photos(db, auction, updated)
+                db.execute(
+                    "INSERT INTO meta VALUES (?,?)", (receipt, "1" if added else "0")
+                )
+                return added
             if op == "import_lots":
                 auction = number(args["auction"])
                 lots = [validated_lot(v) for v in args["lots"]]
@@ -746,7 +782,12 @@ class Database:
                     "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'"
                 )
                 return True
-            if op in {"get_shipping", "save_shipping", "export_shipping"}:
+            if op in {
+                "get_shipping",
+                "save_shipping",
+                "export_shipping",
+                "export_selected_shipping",
+            }:
                 key = args["key"]
                 if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{24}", key):
                     raise ValueError("Invalid shipping auction")
@@ -831,6 +872,10 @@ class Database:
                     if current != updated:
                         self.put(db, "shipping", key, updated)
                     return updated
+                if op == "export_selected_shipping" and not isinstance(
+                    args.get("buyer_ids"), list
+                ):
+                    raise ValueError("Selected export requires a customer list")
                 export_id = args["id"]
                 if not isinstance(export_id, str) or not re.fullmatch(
                     r"[a-f0-9]{32}", export_id
@@ -858,6 +903,7 @@ class Database:
                     as_batch(current),
                     f"shared:{export_id}",
                     include_measurements=measurements,
+                    buyer_ids=args.get("buyer_ids"),
                 )
                 self.put(db, "shipping", key, batch_data(batch))
                 db.execute("INSERT INTO exports VALUES (?,?,?)", (export_id, key, raw))
@@ -875,6 +921,17 @@ class Database:
                     raise ValueError("This export is not available on this host")
                 return base64.b64encode(row[0]).decode()
             raise ValueError("Unknown sharing operation")
+
+    def _receive_photos(self, photos):
+        for photo in photos:
+            digest = photo["hash"]
+            path = self.asset(digest)
+            if "data" in photo:
+                raw = base64.b64decode(photo["data"], validate=True)
+                if self.store_photo(raw) != digest:
+                    raise ValueError("Photo identity does not match its contents")
+            elif not path.is_file():
+                raise ValueError("Photo is missing from the host")
 
     def _create(self, db, op, args):
         """Allocate a new auction or lot. A number chosen while offline is kept
@@ -1206,6 +1263,8 @@ class Client:
             return self._offline_view()
 
     def _fetch(self):
+        known_store = self.store()
+        generation = known_store.generation() if known_store else None
         upload, renumbered = self._upload()
         try:
             result = self.request("snapshot", **upload)
@@ -1248,8 +1307,8 @@ class Client:
         store = self.store()
         if store is None:
             return result
-        store.remember(result)
-        return offline.overlay(result, store.pending())
+        store.remember(result, generation)
+        return store.view() or result
 
     # -- working offline ----------------------------------------------------
 
@@ -1290,12 +1349,7 @@ class Client:
         photos = []
         for path in lot.photos:
             raw, digest = self._photo_bytes(path, expected["photos"])
-            target = self._cached_photo(digest)
-            if (
-                not target.is_file()
-                or hashlib.sha256(target.read_bytes()).hexdigest() != digest
-            ):
-                storage.atomic_write(target, raw)
+            self._cache_photo(digest, raw)
             photos.append(digest)
         if len(photos) > PHOTO_LIMIT:
             raise NetworkError("Too many photos")
@@ -1358,6 +1412,7 @@ class Client:
         # Persisted, so an interrupted sync keeps renumbering later entries.
         numbers = store.renumbered()
         auctions, lots = numbers["auctions"], numbers["lots"]
+        baselines = store.replay_baselines()
         while entries := store.pending():
             path, entry = entries[0]
             op, auction = entry["op"], entry["auction"]
@@ -1379,16 +1434,24 @@ class Client:
                         if (at, data["lot_number"]) != (auction, n):
                             lots[(auction, n)] = (at, data["lot_number"])
                     else:
-                        expected = {**entry["expected"], "lot_number": an}
-                        self.request(
-                            "save_lot",
-                            auction=at,
-                            lot={**entry["lot"], "lot_number": an},
-                            photos=self._queued_photos(
-                                entry["photos"], expected["photos"]
-                            ),
-                            expected=expected,
-                        )
+                        key = f"{auction}/{n}"
+                        prior = baselines.get(key, {})
+                        if prior.get("path") == path.name:
+                            accepted = prior["accepted"]
+                        else:
+                            baseline = (
+                                prior["accepted"]
+                                if entry["expected"] == prior.get("local")
+                                else None
+                            )
+                            accepted = self._replay_lot_save(at, an, entry, baseline)
+                            baselines[key] = {
+                                "path": path.name,
+                                "accepted": accepted,
+                                "local": {**entry["lot"], "photos": entry["photos"]},
+                            }
+                            store.keep_replay_baselines(baselines)
+                        store.remember_lot(at, accepted)
             except Unavailable:
                 raise  # retried, in order, on the next poll
             except NetworkError as e:
@@ -1403,7 +1466,56 @@ class Client:
             result["synced"] += 1
         result["auctions"], result["lots"] = dict(auctions), dict(lots)
         store.finish_renumbering(numbers)
+        store.keep_replay_baselines({})
         return result
+
+    def _replay_lot_save(self, auction, number, entry, baseline=None):
+        expected = {**entry["expected"], "lot_number": number}
+        lot = {**entry["lot"], "lot_number": number}
+        hashes = entry["photos"]
+        if baseline is not None:
+            # The prior save may have merged host fields the offline editor
+            # never saw. Replay only the delta from what the editor did see.
+            lot = self._merge_lot_fields(expected, lot, baseline)
+            expected = baseline
+        before = expected["photos"]
+        photos = self._queued_photos(hashes, before)
+        try:
+            return self.request(
+                "save_lot", auction=auction, lot=lot, photos=photos, expected=expected
+            )
+        except Conflict:
+            if len(hashes) <= len(before) or hashes[: len(before)] != before:
+                raise  # Never merge a removal or reorder automatically.
+
+            # Read the host directly: snapshot() overlays the queued edit.
+            snapshot = self.request("snapshot")
+            current = next(
+                (
+                    record
+                    for record in snapshot["auctions"].get(str(auction), [])
+                    if record["lot_number"] == number
+                ),
+                None,
+            )
+            if current is None or current["photos"] not in (before, hashes):
+                raise
+
+            merged = self._merge_lot_fields(expected, lot, current)
+            # Use the new baseline so another intervening edit still conflicts.
+            return self.request(
+                "save_lot", auction=auction, lot=merged, photos=photos, expected=current
+            )
+
+    @staticmethod
+    def _merge_lot_fields(expected, lot, current):
+        merged = {key: value for key, value in current.items() if key != "photos"}
+        for key, value in lot.items():
+            if value != expected.get(key):
+                if current.get(key) not in (expected.get(key), value):
+                    raise Conflict("Someone else changed this field on the host.")
+                merged[key] = value
+        return merged
 
     def prefetch(self, snapshot, limit=24):
         """Download a few photos not yet on this computer, newest auctions
@@ -1492,21 +1604,35 @@ class Client:
         lot.photos = paths
         return lot
 
+    def _cache_photo(self, digest, raw):
+        target = self._cached_photo(digest)
+        if (
+            not target.is_file()
+            or hashlib.sha256(target.read_bytes()).hexdigest() != digest
+        ):
+            storage.atomic_write(target, raw)
+
     def save_lot(self, auction, lot, expected):
+        store = self.store()
         photos = []
         for path in lot.photos:
             raw, digest = self._photo_bytes(path, expected["photos"])
+            if store is not None:
+                self._cache_photo(digest, raw)
             record = {"hash": digest}
             if digest not in expected["photos"]:
                 record["data"] = base64.b64encode(raw).decode()
             photos.append(record)
-        return self.request(
+        saved = self.request(
             "save_lot",
             auction=auction,
             lot=lot_data(lot),
             photos=photos,
             expected=expected,
         )
+        if store is not None:
+            store.remember_lot(auction, saved)
+        return saved
 
 
 class LocalClient(Client):
@@ -1534,6 +1660,21 @@ class LocalClient(Client):
             raise NetworkError(str(e)) from e
 
 
+def _local_copy_folder(config, identity):
+    if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{32}", identity):
+        return None
+    return config.data_dir / "shared-copies" / identity
+
+
+def pending_local_copies(config, identity):
+    folder = _local_copy_folder(config, identity)
+    return (
+        {int(p.stem) for p in folder.glob("*.txt") if re.fullmatch(r"[0-9]+", p.stem)}
+        if folder is not None
+        else set()
+    )
+
+
 def unshared_auctions(config, snapshot, deletions=()):
     """This computer's spreadsheet auctions missing from the shared catalogue.
 
@@ -1548,17 +1689,19 @@ def unshared_auctions(config, snapshot, deletions=()):
             at = datetime.fromisoformat(entry["created"])
             deleted[entry["auction"]] = max(at, deleted.get(entry["auction"], at))
     found = {}
+    resume = pending_local_copies(config, snapshot.get("identity"))
     for auction in excel.list_auctions(config.auctions_dir):
-        if str(auction) in snapshot["auctions"]:
+        if str(auction) in snapshot["auctions"] and auction not in resume:
             continue
-        changed = max(
-            path.stat().st_mtime
-            for path in (
-                excel.auction_path(config.auctions_dir, auction),
-                lot_details.details_path(config.data_dir, auction),
-            )
-            if path.exists()
-        )
+        workbook = excel.auction_path(config.auctions_dir, auction)
+        if not workbook.is_file():
+            continue
+        changed = workbook.stat().st_mtime
+        details = lot_details.details_path(config.data_dir, auction)
+        try:
+            changed = max(changed, details.stat().st_mtime)
+        except FileNotFoundError:
+            pass
         if auction in deleted and deleted[auction] >= datetime.fromtimestamp(
             changed, UTC
         ):
@@ -1568,25 +1711,46 @@ def unshared_auctions(config, snapshot, deletions=()):
 
 
 def copy_local_auction(client, config, auction):
-    """Add a spreadsheet auction, with photos, to the shared catalogue. Lots
-    already there are left as they are; the workbook is not changed."""
-    lots = catalogue.load(
-        excel.auction_path(config.auctions_dir, auction),
-        lot_details.details_path(config.data_dir, auction),
-    )
-    added = {
-        v["lot_number"]: v
-        for v in client.request(
-            "import_lots", auction=auction, lots=[lot_data(lot) for lot in lots]
+    """Copy whole lots atomically; retries never update an existing shared lot."""
+    folder = _local_copy_folder(config, client.identity)
+    if folder is None:
+        raise NetworkError("Connect to the host before copying local auctions.")
+    if not client.request("snapshot").get("atomic_local_copy"):
+        raise NetworkError(
+            "Update Simple Auction on the host before copying local auctions."
         )
-    }
+    marker = folder / f"{number(auction)}.txt"
+    with storage.lock:
+        lots = catalogue.load(
+            excel.auction_path(config.auctions_dir, auction),
+            lot_details.details_path(config.data_dir, auction),
+        )
+        if marker.exists():
+            token = marker.read_text(encoding="ascii")
+        else:
+            token = uuid4().hex
+            storage.atomic_write(marker, token.encode("ascii"))
+    added = 0
     for lot in lots:
-        lot.photos = image.lot_photo_files(
-            lot.lot_number, config.auction_photos_dir(auction)
+        with storage.lock:
+            photos = [
+                {"hash": digest, "data": base64.b64encode(raw).decode()}
+                for path in image.lot_photo_files(
+                    lot.lot_number, config.auction_photos_dir(auction)
+                )
+                for raw, digest in [client._photo_bytes(path, ())]
+            ]
+        added += client.request(
+            "copy_local_lot",
+            auction=auction,
+            lot=lot_data(lot),
+            photos=photos,
+            copy=token,
         )
-        if lot.lot_number in added and lot.photos:
-            client.save_lot(auction, lot, {**added[lot.lot_number], "photos": []})
-    return len(added)
+    if not lots:
+        client.request("import_lots", auction=auction, lots=[])
+    marker.unlink(missing_ok=True)
+    return added
 
 
 def local_addresses():

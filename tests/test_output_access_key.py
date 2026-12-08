@@ -2,7 +2,7 @@ from PySide6.QtWidgets import QApplication
 
 from simple_auction.services import api_key, output
 from simple_auction.services.config import Config
-from simple_auction.ui.settings import SettingsDialog
+from simple_auction.ui.settings import SECTION_RESEARCH, SettingsDialog
 
 
 def test_the_source_does_not_contain_the_passphrase():
@@ -57,7 +57,7 @@ def test_elevated_access_saved_earlier_can_be_removed(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(api_key, "saved", lambda: "existing-gemini-key")
     dialog = SettingsDialog(Config(base_dir=tmp_path, history_access=True), [])
-    dialog.nav.setCurrentRow(dialog.pages.count() - 1)  # Research
+    dialog.show_section(SECTION_RESEARCH)
     dialog.show()
     assert dialog.history_access()
     assert dialog.lock_history.isVisibleTo(dialog)

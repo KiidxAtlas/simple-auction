@@ -240,6 +240,7 @@ def test_settings_controls_remain_reachable_on_small_screens(app, tmp_path):
             "Sharing",
             "Folders",
             "Research",
+            "Shipping",
         ]
         assert dialog.pages.currentIndex() == 0
         expected_visible = {
@@ -250,6 +251,7 @@ def test_settings_controls_remain_reachable_on_small_screens(app, tmp_path):
             "Sharing": [dialog.network],
             "Folders": [dialog.folder, dialog.photos],
             "Research": [dialog.key],
+            "Shipping": [dialog.shipping_pricing],
         }
         everything = [w for ws in expected_visible.values() for w in ws]
         for section, visible in expected_visible.items():

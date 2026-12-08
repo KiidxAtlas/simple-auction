@@ -16,7 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from simple_auction.models import Lot
-from simple_auction.services.research import AUTOFILL_FIELDS, MAX_PHOTOS
+from simple_auction.services.research import (
+    AUTOFILL_FIELDS,
+    MAX_PHOTOS,
+    valid_suggested_year,
+)
 from simple_auction.services.title_layout import (
     CUSTOM_PREFIX,
     CustomField,
@@ -144,6 +148,27 @@ class AutofillDialog(QDialog):
         footer.setObjectName("settingsFooter")
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(20, 12, 20, 12)
+        if "year" in self.rows:
+            check, edit = self.rows["year"]
+            error = QLabel(
+                "Enter a four-digit year or uncheck Year to leave it unchanged."
+            )
+            error.setObjectName("fieldHint")
+            error.setWordWrap(True)
+            footer_layout.addWidget(error)
+
+            def validate_year() -> None:
+                invalid = (
+                    check.isEnabled()
+                    and check.isChecked()
+                    and not valid_suggested_year(edit.text().strip())
+                )
+                error.setVisible(invalid)
+                self.fill_button.setEnabled(not invalid)
+
+            check.toggled.connect(validate_year)
+            edit.textChanged.connect(validate_year)
+            validate_year()
         footer_layout.addWidget(buttons)
 
         layout = QVBoxLayout(self)
@@ -156,7 +181,10 @@ class AutofillDialog(QDialog):
     def selected(self) -> dict[str, str]:
         """The ticked suggestions, as edited: {key: value}."""
         return {
-            key: edit.text().strip()
+            key: value
             for key, (check, edit) in self.rows.items()
-            if check.isChecked() and check.isEnabled() and edit.text().strip()
+            if check.isChecked()
+            and check.isEnabled()
+            and (value := edit.text().strip())
+            and (key != "year" or valid_suggested_year(value))
         }

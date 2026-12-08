@@ -13,6 +13,7 @@ import math
 import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
@@ -39,11 +40,13 @@ ALIASES = {
         "bidder number",
         "bidder no",
         "bidder id",
+        "bidderId",
         "buyer id",
         "buyer number",
         "paddle number",
         "paddle",
         "bidder paddle number",
+        "paddleid",
     ],
     "name": ["shipping name", "bidder name", "buyer name", "full name", "name"],
     "first_name": ["bidder first name", "buyer first name", "first name"],
@@ -61,6 +64,7 @@ ALIASES = {
         "shipping address",
         "ship to address",
         "bidder shipping address",
+        "shipping 1",
         "address line 1",
         "address 1",
         "street address",
@@ -70,6 +74,7 @@ ALIASES = {
     "address2": [
         "shipping address line 2",
         "shipping address 2",
+        "shipping 2",
         "address line 2",
         "address 2",
     ],
@@ -92,8 +97,8 @@ ALIASES = {
         "postal code",
     ],
     "country": ["shipping country", "bidder country", "country code", "country"],
-    "lot": ["lot number", "lot no", "lot", "lot identifier"],
-    "title": ["lot title", "lot description", "title", "description"],
+    "lot": ["lot number", "lotnumber", "lot no", "lot", "lot identifier"],
+    "title": ["lot title", "lottitle", "lot description", "title", "description"],
 }
 ADDRESS_FIELDS = (
     "name",
@@ -181,45 +186,56 @@ def guess_mapping(headers: list[str]) -> dict[str, int | None]:
     }
 
 
+def _report_rows(text, dialect=csv.excel, **options):
+    reader = csv.reader(io.StringIO(text, newline=""), dialect, strict=True, **options)
+    return (row for row in reader if any(cell.strip() for cell in row))
+
+
+def _is_report_header(row):
+    mapping = guess_mapping(row)
+    return mapping["lot"] is not None and any(
+        mapping[key] is not None for key in ("buyer_id", "name", "first_name", "email")
+    )
+
+
 def read_report(path: Path) -> Sheet:
     raw = path.read_bytes()
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("cp1252")
+    # An auction summary can have a different number of columns, making Sniffer
+    # reject the correct delimiter. Prefer recognized report headings over it.
+    for delimiter in ",;\t":
+        rows = _report_rows(text, delimiter=delimiter)
+        try:
+            header = next(
+                (row for row in islice(rows, 15) if _is_report_header(row)), None
+            )
+        except csv.Error:
+            continue
+        if header is not None:
+            break
+    else:
+        try:
+            dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        rows = _report_rows(text, dialect)
+        header = None
     try:
-        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-    try:
-        rows = [
-            r
-            for r in csv.reader(io.StringIO(text, newline=""), dialect, strict=True)
-            if any(c.strip() for c in r)
-        ]
+        if header is None:
+            header = next(rows, None)
+        data = list(rows)
     except csv.Error as e:
         raise ShippingError(f"Cannot read this CSV: {e}") from e
-    if not rows:
+    if header is None:
         raise ShippingError("This CSV is empty.")
-    # Some exports start with the auction title before the column headings.
-    header = next(
-        (
-            i
-            for i, r in enumerate(rows[:15])
-            if guess_mapping(r)["lot"] is not None
-            and any(
-                guess_mapping(r)[key] is not None
-                for key in ("buyer_id", "name", "first_name", "email")
-            )
-        ),
-        0,
-    )
-    headers = [c.strip() for c in rows[header]]
-    if len(headers) < 2 or not rows[header + 1 :]:
+    if len(header) < 2 or not data:
         raise ShippingError(
             "No auction rows found. Export the Winning Bidders Report as CSV."
         )
-    return Sheet(headers=headers, rows=rows[header + 1 :])
+    return Sheet(headers=[cell.strip() for cell in header], rows=data)
 
 
 def build_batch(
@@ -343,12 +359,22 @@ def problems(
 
 
 def ready_packages(
-    batch: Batch, *, include_measurements: bool = True
+    batch: Batch,
+    *,
+    include_measurements: bool = True,
+    buyer_ids: list[str] | None = None,
 ) -> list[tuple[Buyer, Package]]:
+    if buyer_ids is not None:
+        if not isinstance(buyer_ids, list) or any(
+            not isinstance(i, str) for i in buyer_ids
+        ):
+            raise ShippingError("Invalid customer selection.")
+        if not set(buyer_ids).issubset(b.id for b in batch.buyers):
+            raise ShippingError("A selected customer is no longer in this auction.")
     return [
         (b, p)
         for b in batch.buyers
-        if not b.pickup
+        if not b.pickup and (buyer_ids is None or b.id in buyer_ids)
         for p in b.packages
         if (p.packed or not include_measurements)
         and not p.exported_at
@@ -460,9 +486,12 @@ def export_batch(
     output: Path,
     *,
     include_measurements: bool = True,
+    buyer_ids: list[str] | None = None,
 ) -> Batch:
     """Commit the CSV and export ledger together; failed writes preserve both."""
-    ready = ready_packages(batch, include_measurements=include_measurements)
+    ready = ready_packages(
+        batch, include_measurements=include_measurements, buyer_ids=buyer_ids
+    )
     if not ready:
         raise ShippingError("No new shipments are ready to export.")
     if output.suffix.lower() != ".csv" or output.resolve() == progress_path.resolve():
@@ -478,7 +507,10 @@ def export_batch(
             "Choose a new CSV filename so previous shipping exports are preserved."
         )
     raw, updated = prepare_export(
-        batch, str(output.resolve()), include_measurements=include_measurements
+        batch,
+        str(output.resolve()),
+        include_measurements=include_measurements,
+        buyer_ids=buyer_ids,
     )
     storage.commit(
         {output: raw, progress_path: encode(updated)},
@@ -488,10 +520,16 @@ def export_batch(
 
 
 def prepare_export(
-    batch: Batch, exported_file: str, *, include_measurements: bool = True
+    batch: Batch,
+    exported_file: str,
+    *,
+    include_measurements: bool = True,
+    buyer_ids: list[str] | None = None,
 ) -> tuple[bytes, Batch]:
     """Prepare a CSV and ledger; file and server callers commit them atomically."""
-    ready = ready_packages(batch, include_measurements=include_measurements)
+    ready = ready_packages(
+        batch, include_measurements=include_measurements, buyer_ids=buyer_ids
+    )
     if not ready:
         raise ShippingError("No new shipments are ready to export.")
     stream = io.StringIO(newline="")

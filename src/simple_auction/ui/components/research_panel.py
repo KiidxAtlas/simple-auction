@@ -203,6 +203,7 @@ class ResearchPanel(QFrame):
         self._turns: list[_Turn] = []
         self._job: _Job | None = None
         self._pending_fill: tuple[dict, Lot] | None = None
+        self._fill_dialog: AutofillDialog | None = None
         self._has_lot = False
         self._stopping = False
         self._render_timer = QTimer(self)
@@ -348,6 +349,9 @@ class ResearchPanel(QFrame):
             self._job.stop()  # finishes on its own; its signals are ignored
             self._job = None
         self._pending_fill = None
+        if self._fill_dialog is not None:
+            dialog, self._fill_dialog = self._fill_dialog, None
+            dialog.reject()
         self.photos_toggle.setChecked(False)
         self._chat = ResearchChat(
             custom_fields=self._custom_fields,
@@ -562,15 +566,26 @@ class ResearchPanel(QFrame):
 
     def _review_fill(self) -> None:
         pending, self._pending_fill = self._pending_fill, None
-        if pending is None:
+        if pending is None or self._stopping:
             return
         values, lot = pending
-        dialog = AutofillDialog(values, lot, self._custom_fields, self.window())
-        try:
-            if dialog.exec() and (chosen := dialog.selected()):
-                self.apply_requested.emit(chosen)
-        finally:
-            dialog.deleteLater()
+        dialog = AutofillDialog(values, lot, self._custom_fields, self)
+        self._fill_dialog = dialog
+
+        def finished(result: int) -> None:
+            current = self._fill_dialog is dialog
+            if current:
+                self._fill_dialog = None
+            try:
+                if current and result and (chosen := dialog.selected()):
+                    self.apply_requested.emit(chosen)
+            finally:
+                dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        # A reply can land inside run_io's event loop. A nested exec() would
+        # prevent it from returning and lifting its application-wide input block.
+        dialog.open()
 
     def _label(self, key: str) -> str:
         labels = {k: label for k, label, _hint in AUTOFILL_FIELDS}

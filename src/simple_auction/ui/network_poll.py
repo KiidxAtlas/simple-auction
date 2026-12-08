@@ -26,6 +26,7 @@ class NetworkPoll(QThread):
         self.connection = None
         self.result = None
         self.synced = None
+        self.conflicts = []
         self.error = None
 
     def run(self):
@@ -89,3 +90,9 @@ class NetworkPoll(QThread):
             self.result = (snapshot, batch, record, lot)
         except Exception as e:  # noqa: BLE001 - report failures to the GUI without terminating Qt
             self.error = e
+        finally:
+            # A later replay or fetch can disconnect after a conflict was
+            # archived. Keep its notice independent of the sync result.
+            store = self.connection.store() if self.connection else None
+            if store is not None:
+                self.conflicts = store.unseen_conflicts()

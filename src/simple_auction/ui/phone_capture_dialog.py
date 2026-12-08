@@ -159,9 +159,14 @@ class PhoneCaptureDialog(QDialog):
         self._timer.start()
         self._refresh()
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, stop: bool = False) -> None:
         if self._session is None or self._finished:
             return
+        active = not stop and self._session.active
+        if not active:
+            # Take the final snapshot only after the listener stops, including
+            # at expiry, so there can be no upload after the last refresh.
+            self._session.stop()
         for photo in self._session.photos:
             if photo.path in self._seen:
                 continue
@@ -171,7 +176,7 @@ class PhoneCaptureDialog(QDialog):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             self.received.addItem(item)
-        if self._session.active:
+        if active:
             seconds = self._session.remaining
             self.status.setText(
                 f"{len(self._seen)} photo(s) received · link expires in {seconds // 60}:{seconds % 60:02d}"
@@ -196,6 +201,14 @@ class PhoneCaptureDialog(QDialog):
     def done(self, result: int) -> None:
         if self._finished:
             return
+        if result == QDialog.DialogCode.Accepted:
+            reviewed = self.received.count()
+            self._refresh(stop=True)
+            if self.received.count() != reviewed:
+                self.status.setText(
+                    "More photos arrived. Review them, then click Add photos again."
+                )
+                return
         chosen = [
             self.received.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self.received.count())
@@ -205,8 +218,6 @@ class PhoneCaptureDialog(QDialog):
             return
         self._finished = True
         self._timer.stop()
-        if self._session is not None:
-            self._session.stop()
         if result == QDialog.DialogCode.Accepted:
             self.photos = chosen
             for path in Path(self._temporary.path()).iterdir():

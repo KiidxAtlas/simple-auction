@@ -446,6 +446,10 @@ including if the host's local address changed. If the host opens later, the othe
 computer keeps retrying without asking you to pair again. Existing pairings remain
 valid when upgrading; their host code is displayed as six digits. UDP discovery
 must be allowed for automatic recovery after an address change.
+To stop reconnecting, open **Settings → Sharing**, uncheck **Share with another
+computer**, and click **Save**. On a computer that joined a host, clearing the
+saved **Host address** and clicking **Save** also turns off sharing. Neither
+action deletes auctions, photos, or the local cache.
 
 The host imports existing auctions, lot details, photos, and shipping progress
 once into `<main folder>/data/shared.sqlite3`, without deleting the source files.
@@ -469,10 +473,18 @@ loads the latest version and asks before discarding unsaved edits. Settings
 remains available while disconnected; changing connections preserves drafts in
 `data/shared-drafts/`. Retry saving after reconnecting.
 
+If the regular Photos folder cannot be updated, the shared catalogue still
+serves the saved images and shows **Photos folder update pending** while it
+retries. If copying local auctions was interrupted, choose **Reload from host**
+to retry. Both computers must be on a version that supports resumable copies.
+To locate edits the host refused after an offline session, open **Recover deleted
+items** and choose **Rejected offline edits on this computer**. Export a copy to
+review the saved text and photos without modifying any current lots.
+
 Shipping CSV generation and export history commit in one database transaction.
 A failed download offers **Recover CSV download…**, including after restarting.
-**Download CSV again** downloads the latest export without creating shipments
-again. Exports made before sharing remain on the computer that created them.
+**Download CSV again** lets you choose a previous shared export without creating
+shipments again. Exports made before sharing remain on the computer that created them.
 
 Sharing uses authenticated HTTP restricted to private IPv4 networks. The pairing
 code grants access to all shared auction, photo, and buyer data. Use a trusted
@@ -504,8 +516,14 @@ export; use your own Winning Bidders Report and confirm its column mapping.
    **inches**. Tab moves through length, width, and height. Click **Mark ready &
    next**, or press Enter in the height field. For multiple boxes, use **Add box**,
    select it, and check the lots that belong in it. Each lot belongs to one box.
-4. Click **Export to Pirate Ship…** under the buyer queue to save ready shipments. The export panel
-   shows the file and buttons to open its folder and Pirate Ship. In Pirate Ship,
+4. Click **Export selected customers…** under the buyer queue, check the customers
+   to send now, and choose a CSV destination. The chooser lists customers with ready
+   boxes and shows how many are ready versus still unexported. Only selected
+   customers' ready boxes are exported; other buyers and unfinished boxes remain
+   available for later. You do not need to finish the whole auction. Alternatively,
+   **Export all ready…** exports every ready box regardless of the queue's search
+   or filter. Canceling the chooser or file dialog does not mark boxes exported.
+   The export panel shows the file and buttons to open its folder and Pirate Ship. In Pirate Ship,
    choose **Upload a Spreadsheet** and select the CSV. Map **Weight (Pounds)** to
    pounds and the dimensions to inches, review the shipments, then buy labels.
    Local pickups, incomplete shipments, and shipments already exported stay out
@@ -515,6 +533,38 @@ Every shipment must be weighed and measured before it can be exported; there is
 no addresses-only export. Each buyer starts with one box containing all their
 lots. Saved weights from earlier versions are displayed and exported in pounds
 without changing the stored measurement.
+
+### Shipping price matrix
+
+In **Settings → Shipping**, use **Add condition** to set a lower postage price,
+an upper postage price, and a markup percentage. The lower price is inclusive
+and the upper price is exclusive: a $10 quote matches a $10–$20 rule, not a
+$0–$10 rule. Overlapping ranges and invalid values cannot be saved. Prices
+outside all ranges receive no markup; an empty matrix leaves postage unchanged.
+
+**Shipping → Package details** shows a per-box estimate and **With markup (USD)**
+side by side. A $12 estimate with a 25% markup gives $15. These amounts are not
+saved and do not update Proxibid invoices. The Settings calculator previews draft
+markup rules before saving.
+
+#### Live FedEx estimates
+
+To enable FedEx estimates, set the `FEDEX_*` variables in `.env.example` in your
+local `.env` or launch environment and restart the app. Use production
+credentials for a FedEx Rates API project and your own account number and origin
+address. Don't share the `.env` file. Choose the ground service appropriate for
+your destinations; the configured service determines whether the destination is
+treated as commercial or residential. Estimates assume scheduled pickup.
+
+For a U.S. box, check **Ordinary merchandise only** and select the applicable
+signature option. Edits to the buyer address, weight, dimensions, or signature
+option clear the old estimate immediately and request a new one after a short
+pause. The app sends the shipping addresses and measurements to FedEx, but not
+buyer names, email addresses, or lot descriptions. Boxes containing firearms,
+ammunition, or other regulated goods must stay unchecked and get separate review;
+no ordinary parcel rate is substituted for them. FedEx estimates are not proof
+of service eligibility or a guarantee of the billed amount. No labels are bought.
+Without FedEx configuration, **Carrier quote (USD)** remains a manual input.
 
 In standalone file mode, packing progress is saved automatically under
 `<main folder>/data/shipping/`. With sharing enabled or after host migration, it

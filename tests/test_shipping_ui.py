@@ -1,19 +1,32 @@
+import base64
 import csv
 import io
 import os
 import subprocess
 import sys
 import textwrap
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QInputDialog,
+    QMessageBox,
+)
 
-from simple_auction.services import shipping
+from simple_auction.services import network, shipping
 from simple_auction.services.config import Config
+from simple_auction.services.fedex_rates import RateSettings
 from simple_auction.services.importer import Sheet
 from simple_auction.ui import main_page
+from simple_auction.ui.fedex_quote import FedExQuote
 from simple_auction.ui.shipping_import_dialog import ShippingImportDialog
 from simple_auction.ui.shipping_page import ShippingPage
 
@@ -79,6 +92,87 @@ def page(app, tmp_path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_packing_price_preview_uses_saved_markup_rules(page):
+    page.set_markup_rules([{"minimum": "10", "maximum": "20", "percent": "25"}])
+    assert page.marked_up_price.text() == "—"
+    page.postage_quote.setText("$12.00")
+    assert page.postage_quote.text() == "$12.00"
+    assert page.marked_up_price.text() == "$15.00"
+    assert not page.dirty
+
+    page.set_markup_rules([])
+    assert page.marked_up_price.text() == "$12.00"
+    page.postage_quote.setText("12.345")
+    assert page.marked_up_price.text() == "—"
+    assert "two decimal places" in page.quote_hint.text()
+
+    for change in (
+        lambda: page.measurements["weight_lb"].setText("2.5"),
+        lambda: page.address["zip"].setText("02109"),
+        page.add_box.click,
+    ):
+        page.postage_quote.setText("12.00")
+        change()
+        assert page.postage_quote.text() == ""
+        assert page.marked_up_price.text() == "—"
+
+
+def test_live_fedex_estimate_waits_for_confirmation_and_refreshes(page, monkeypatch):
+    settings = RateSettings(
+        "test", "key", "secret", "10 Main St", "Boston", "MA", "02108", "FEDEX_GROUND"
+    )
+    monkeypatch.setattr(RateSettings, "from_env", lambda: settings)
+    requests = []
+    monkeypatch.setattr(
+        FedExQuote, "request", lambda self, payload: requests.append(payload)
+    )
+    live = ShippingPage(page.folder)
+    live.activate()
+    live.set_markup_rules([{"minimum": "10", "maximum": "20", "percent": "25"}])
+    live._quote_timer.setInterval(5)
+    try:
+        for key in live.measurements:
+            live.measurements[key].setText("10")
+        QTest.qWait(20)
+        assert not requests
+        assert "Needs review" in live.quote_hint.text()
+        assert live.postage_quote.isReadOnly()
+
+        live.ordinary_box.setChecked(True)
+        live.signature.setCurrentIndex(live.signature.findData("ADULT"))
+        QTest.qWait(30)
+        assert len(requests) == 1
+        shipment = requests[0]["requestedShipment"]
+        assert (
+            shipment["requestedPackageLineItems"][0]["packageSpecialServices"][
+                "signatureOptionType"
+            ]
+            == "ADULT"
+        )
+        live._fedex.succeeded.emit("12.00")
+        assert live.postage_quote.text() == "$12.00"
+        assert live.marked_up_price.text() == "$15.00"
+
+        live.measurements["weight_lb"].setText("11")
+        assert live.marked_up_price.text() == "—"
+        live.address["zip"].setText("02109")
+        QTest.qWait(30)
+        assert len(requests) == 2
+        shipment = requests[1]["requestedShipment"]
+        assert shipment["requestedPackageLineItems"][0]["weight"]["value"] == 11
+        assert shipment["recipient"]["address"]["postalCode"] == "02109"
+
+        live.add_box.click()
+        assert not live.ordinary_box.isChecked()
+        assert live.postage_quote.text() == ""
+        QTest.qWait(20)
+        assert len(requests) == 2
+    finally:
+        live._save_timer.stop()
+        live.close()
+        live.deleteLater()
 
 
 def test_column_preview_and_cancel_do_not_write_anything(app, tmp_path):
@@ -220,7 +314,14 @@ def test_completed_report_does_not_reappear_over_confirmation(tmp_path):
         **os.environ,
         "QT_QPA_PLATFORM": "offscreen",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": str(Path(shipping.__file__).resolve().parents[2]),
+        "PYTHONPATH": os.pathsep.join(
+            path
+            for path in (
+                str(Path(shipping.__file__).resolve().parents[2]),
+                os.environ.get("PYTHONPATH"),
+            )
+            if path
+        ),
     }
     result = subprocess.run(
         [sys.executable, "-c", script, str(report)],
@@ -391,8 +492,6 @@ def test_unknown_columns_open_mapping_and_block_import(app, tmp_path):
 
 
 def test_ready_and_next_and_status_filters(page):
-    from dataclasses import replace
-
     buyer = replace(
         page.batch.buyers[0],
         id="0050",
@@ -523,3 +622,110 @@ def test_layout_keeps_packing_actions_visible_at_normal_and_narrow_widths(page):
             bottom_right = widget.mapTo(page, rectangle.bottomRight())
             assert page.rect().contains(top_left)
             assert page.rect().contains(bottom_right)
+
+
+def test_shared_save_refreshes_selected_buyer_after_merge(page):
+    first = page.batch.buyers[0]
+    second = replace(
+        first, id="0043", lots={"81": "Bowl"}, packages=[shipping.Package(lots=["81"])]
+    )
+    page.batch.buyers.append(second)
+    page.shared = True
+    page.path = "auction"
+    page._shared_base = network.batch_data(page.batch)
+    page._fill_buyers()
+    sent = []
+
+    def merge(operation, *, batch, **_args):
+        assert operation == "save_shipping"
+        sent.append(batch)
+        merged = deepcopy(batch)
+        if len(sent) == 1:
+            merged["buyers"][0]["zip"] = "02110"
+        return merged
+
+    page.client = SimpleNamespace(identity="host", request=merge)
+    page.buyers.setCurrentCell(1, 0)
+    page.measurements["weight_lb"].setText("2")
+    page.buyers.setCurrentCell(0, 0)
+    assert page.flush()
+    assert page.address["zip"].text() == "02110"
+    assert "02110" in page.address_summary.text()
+    page.address["city"].setText("Cambridge")
+    assert page.flush()
+    assert sent[-1]["buyers"][0]["zip"] == "02110"
+    assert sent[-1]["buyers"][0]["city"] == "Cambridge"
+
+
+def test_old_host_rejects_selected_export_without_blocking_explicit_all_ready_export(
+    page, tmp_path, monkeypatch
+):
+    for edit in page.measurements.values():
+        edit.setText("2")
+    page.ready_next.click()
+    assert page.flush()
+    page.shared = True
+    page.path = "auction"
+    calls = []
+
+    def request(operation, *, id, buyer_ids, **_args):
+        calls.append((operation, buyer_ids))
+        if operation == "export_selected_shipping":
+            raise network.NetworkError("Unknown sharing operation")
+        raw, batch = shipping.prepare_export(
+            page.batch, f"shared:{id}", buyer_ids=buyer_ids
+        )
+        return {"csv": base64.b64encode(raw), "batch": network.batch_data(batch)}
+
+    errors = []
+    output = tmp_path / "ship.csv"
+    page.client = SimpleNamespace(identity="host", request=request)
+    monkeypatch.setattr(page, "_error", lambda error: errors.append(str(error)))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(output), ""))
+
+    page.export_report(buyer_ids=["0042"])
+    assert calls == [("export_selected_shipping", ["0042"])]
+    assert not output.exists()
+    assert not page._pending_export_path().exists()
+    assert "Update Simple Auction on the host" in errors[0]
+    assert page.export_selected_button.isEnabled()
+    assert "Export all ready" in page.export_button.text()
+
+    page.export_button.click()
+    assert calls[-1] == ("export_shipping", None)
+    assert output.exists()
+    assert page.batch.buyers[0].packages[0].exported_at
+
+
+def test_can_download_an_earlier_shared_export(page, tmp_path, monkeypatch):
+    buyer = page.batch.buyers[0]
+    first = buyer.packages[0]
+    buyer.packages = [
+        replace(
+            first, exported_file="shared:older", exported_at="2025-01-01T00:00:00+00:00"
+        ),
+        replace(
+            first,
+            id="second-box",
+            exported_file="shared:newer",
+            exported_at="2025-01-02T00:00:00+00:00",
+        ),
+    ]
+    output = tmp_path / "older.csv"
+    requests = []
+
+    def download(operation, *, id):
+        requests.append((operation, id))
+        return base64.b64encode(b"original CSV bytes")
+
+    page.shared = True
+    page.path = "auction"
+    page.client = SimpleNamespace(identity="host", request=download)
+    page._update_summary()
+    monkeypatch.setattr(
+        QInputDialog, "getItem", lambda *args, **kwargs: (args[3][1], True)
+    )
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(output), ""))
+    page.show_export.click()
+    assert requests == [("download_export", "older")]
+    assert output.read_bytes() == b"original CSV bytes"

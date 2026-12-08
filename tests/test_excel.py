@@ -31,6 +31,30 @@ def test_delete_lots(tmp_path):
     assert [x.lot_number for x in excel.load_auction(path)] == [41000, 41003]
 
 
+@pytest.mark.parametrize("text_number", ["41001", " 41001 ", "041001"])
+def test_text_lot_numbers_read_and_mutate_as_same_lot(tmp_path, text_number):
+    path = excel.auction_path(tmp_path, 41000)
+    with io.BytesIO() as data:
+        wb = Workbook()
+        wb.active.append(["Lot", "Title", "Serial"])
+        wb.active.append([text_number, "Original", "SERIAL"])
+        wb.save(data)
+        wb.close()
+        original = data.getvalue()
+
+    path.write_bytes(original)
+    assert [lot.lot_number for lot in excel.load_auction(path)] == [41001]
+    assert excel.add_lots(path, [Lot(41001, title="Duplicate")]) == []
+    excel.save_lot(path, Lot(41001, title="Updated"))
+    assert [(lot.lot_number, lot.title) for lot in excel.load_auction(path)] == [
+        (41001, "Updated")
+    ]
+
+    path.write_bytes(original)
+    excel.delete_lots(path, {41001})
+    assert excel.load_auction(path) == []
+
+
 def test_list_auctions_ignores_junk(tmp_path):
     for name in ["41000.xlsx", "40000.xlsx", "notes.xlsx", "~$41000.xlsx"]:
         (tmp_path / name).touch()
@@ -454,7 +478,42 @@ def test_export_write_failure_preserves_source(tmp_path, monkeypatch):
         raise PermissionError("Read-only destination")
 
     monkeypatch.setattr(excel.storage, "atomic_write", fail)
-    with pytest.raises(excel.ExcelLockedError):
+    with pytest.raises(PermissionError, match="Read-only destination"):
         excel.export_auction(source, destination)
     assert source.read_bytes() == original
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize(
+    "target", ["source", "other", "symlink", "hardlink", "reserved"]
+)
+def test_xlsx_export_cannot_overwrite_managed_workbooks(tmp_path, shared, target):
+    managed = tmp_path / "auctions"
+    source = excel.auction_path(managed, 41000)
+    other = excel.auction_path(managed, 42000)
+    excel.save_lot(source, Lot(41001, title="Source"))
+    excel.save_lot(other, Lot(42001, title="Other"))
+    before = [p.read_bytes() for p in (source, other)]
+    destination = tmp_path / "alias.xlsx"
+    if target == "source":
+        destination = source
+    elif target == "other":
+        destination = other
+    elif target == "symlink":
+        destination.symlink_to(other)
+    elif target == "hardlink":
+        destination.hardlink_to(other)
+    else:
+        destination = excel.auction_path(managed, 43000)
+
+    with pytest.raises(ValueError, match="Choose an export filename"):
+        if shared:
+            excel.export_lots([Lot(41001)], destination, auctions_dir=managed)
+        else:
+            excel.export_auction(source, destination)
+    assert [p.read_bytes() for p in (source, other)] == before
+    if target in {"symlink", "hardlink"}:
+        assert destination.samefile(other)
+    if target == "reserved":
+        assert not destination.exists()

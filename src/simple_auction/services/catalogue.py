@@ -14,9 +14,17 @@ class CatalogueReadError(ValueError):
     """A catalogue cannot safely be opened for editing."""
 
 
+def _recover_for_read(workbook: Path) -> None:
+    try:
+        storage.recover(storage.journal_path(workbook))
+    except (storage.RecoveryError, OSError) as e:
+        log.exception("Cannot recover catalogue %s", workbook)
+        raise CatalogueReadError(str(e)) from e
+
+
 def load(workbook: Path, details: Path) -> list[Lot]:
     with storage.lock:
-        storage.recover(storage.journal_path(workbook))
+        _recover_for_read(workbook)
         if not workbook.exists():
             return []
         try:
@@ -45,29 +53,40 @@ def save(
     details: Path,
     photos_dir: Path,
     lot: Lot,
+    *,
+    photos_changed: bool = True,
 ) -> tuple[list[Path], dict[Path, bytes]]:
+    """Commit a lot; a text-only save never replaces the stored photo list."""
     with storage.lock:
         storage.recover(storage.journal_path(workbook))
         # Validate sidecar before doing expensive image work or touching files.
         details_data = lot_details.prepare(details, [lot])
         workbook_data = excel.prepare_lot(workbook, lot)
-        changes, photos = image.prepare_photos(lot.lot_number, lot.photos, photos_dir)
+        if photos_changed:
+            changes, photos = image.prepare_photos(
+                lot.lot_number, lot.photos, photos_dir
+            )
+        else:
+            changes = {}
+            photos = image.lot_photo_files(lot.lot_number, photos_dir)
         removed = {p: p.read_bytes() for p, data in changes.items() if data is None}
-        changes[workbook] = workbook_data
-        changes[details] = details_data
         previous = load(workbook, details)
         old = next((v for v in previous if v.lot_number == lot.lot_number), None)
-        if old is not None:
+        if old is not None and (
+            changes
+            or any(
+                getattr(old, k) != getattr(lot, k) for k in vars(old) if k != "photos"
+            )
+        ):
             old_photos = {
                 p: p.read_bytes()
                 for p in image.lot_photo_files(lot.lot_number, photos_dir)
             }
-            if any(
-                getattr(old, k) != getattr(lot, k) for k in vars(old) if k != "photos"
-            ) or any(p not in {workbook, details} for p in changes):
-                recovery.archive_local(
-                    details, "revision", [old], old_photos, workbook=workbook
-                )
+            recovery.archive_local(
+                details, "revision", [old], old_photos, workbook=workbook
+            )
+        changes[workbook] = workbook_data
+        changes[details] = details_data
         _commit(workbook, changes)
         return photos, removed
 
@@ -133,7 +152,11 @@ def delete_auction(workbook: Path, details: Path, photos_dir: Path) -> None:
     """Archive all lots/photos durably before the transactional removal."""
     with storage.lock:
         lots = load(workbook, details)
-        photos = {p: p.read_bytes() for p in photos_dir.glob("*.jpg")}
+        photos = {
+            p: p.read_bytes()
+            for lot in lots
+            for p in image.lot_photo_files(lot.lot_number, photos_dir)
+        }
         recovery.archive_local(details, "auction", lots, photos, workbook=workbook)
         changes = dict.fromkeys(photos)
         changes[workbook] = None
@@ -152,7 +175,7 @@ class Cache:
 
     def load(self, workbook: Path, details: Path) -> list[Lot]:
         with storage.lock:
-            storage.recover(storage.journal_path(workbook))
+            _recover_for_read(workbook)
             key = (workbook.resolve(), details.resolve())
             stamp = tuple(
                 (p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_size)

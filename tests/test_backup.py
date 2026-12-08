@@ -1,3 +1,5 @@
+import errno
+import os
 import sqlite3
 import stat
 import zipfile
@@ -91,24 +93,62 @@ def test_host_requires_database_and_remote_cache_cannot_claim_full_backup(
     assert not (tmp_path / "backup.zip").exists()
 
 
-def test_same_and_nested_photo_roots_roundtrip(configured, tmp_path):
-    for index, photo_root in enumerate(
-        [configured.base_dir, configured.base_dir / "photos"]
-    ):
-        photo_root.mkdir(exist_ok=True)
-        configured.photos_dir = photo_root
-        (photo_root / "image.jpg").write_bytes(b"image")
-        result = backup.create_backup(
-            configured,
-            configured.base_dir / f"output{index}.zip",
-            status_path=tmp_path / "status.json",
+@pytest.mark.parametrize("relative", [".", "photos/2026", "auctions", "data"])
+def test_same_and_nested_photo_roots_roundtrip(configured, tmp_path, relative):
+    config = configured
+    config.photos_dir = config.base_dir / relative
+    config.photos_dir.mkdir(parents=True, exist_ok=True)
+    config.auctions_dir.mkdir(exist_ok=True)
+    (config.photos_dir / "image.jpg").write_bytes(b"image")
+    (config.auctions_dir / "41000.xlsx").write_bytes(b"workbook")
+    result = backup.create_backup(
+        config,
+        config.base_dir / "output.zip",
+        status_path=tmp_path / "status.json",
+    )
+    with zipfile.ZipFile(result.path) as archive:
+        assert "base/output.zip" not in archive.namelist()
+        assert sum(name.endswith("/image.jpg") for name in archive.namelist()) == 1
+    restored = backup.restore_backup(result.path, tmp_path / "restore")
+    assert restored.config.photos_dir == restored.config.base_dir / relative
+    assert (restored.config.photos_dir / "image.jpg").read_bytes() == b"image"
+    assert (restored.config.auctions_dir / "41000.xlsx").read_bytes() == b"workbook"
+    assert (restored.config.data_dir / "shipping" / "batch.json").exists()
+
+
+@pytest.mark.parametrize("setting", ["base_dir", "photos_dir"])
+def test_unavailable_root_is_not_created_to_hold_backup(configured, tmp_path, setting):
+    missing = tmp_path / "unavailable"
+    setattr(configured, setting, missing)
+    with pytest.raises(backup.BackupError, match="unavailable"):
+        backup.create_backup(
+            configured, missing / "backup.zip", status_path=tmp_path / "status.json"
         )
-        with zipfile.ZipFile(result.path) as archive:
-            assert not any(
-                name.endswith(f"output{index}.zip") for name in archive.namelist()
-            )
-        restored = backup.restore_backup(result.path, tmp_path / f"restore{index}")
-        assert (restored.config.photos_dir / "image.jpg").read_bytes() == b"image"
+    assert not missing.exists()
+    assert not (tmp_path / "status.json").exists()
+
+
+@pytest.mark.parametrize("where", ["base_dir", "photos_dir", "shipping"])
+def test_unreadable_backup_folder_does_not_publish_backup(
+    configured, tmp_path, monkeypatch, where
+):
+    unreadable = (
+        configured.data_dir / "shipping"
+        if where == "shipping"
+        else getattr(configured, where)
+    )
+    scandir = os.scandir
+
+    def deny(path):
+        if path == unreadable or path == str(unreadable):
+            raise PermissionError(errno.EACCES, "Unreadable folder", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny)
+    with pytest.raises(backup.BackupError, match="Cannot read backup folder"):
+        make(configured, tmp_path)
+    assert not (tmp_path / "backup.zip").exists()
+    assert not (tmp_path / "status.json").exists()
 
 
 def test_never_replace_existing_backup_or_restore_data(configured, tmp_path):

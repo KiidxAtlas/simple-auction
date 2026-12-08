@@ -488,3 +488,33 @@ def test_autofill_review_ticks_empty_fields_and_fills_the_lot(app):
     assert form.is_dirty()
     form.mark_saved()
     form.deleteLater()
+
+
+def test_form_photo_baseline_tracks_order_and_keeps_late_changes_dirty(app, tmp_path):
+    original = [tmp_path / "front.jpg", tmp_path / "back.jpg"]
+    late = tmp_path / "late.jpg"
+    form = LotForm()
+    try:
+        form.load(Lot(1, photos=original), 1000)
+        assert not form.photos_changed()
+        baseline = form.saved_photos()
+        form._photos.reverse()
+        assert form.photos_changed()
+        reordered = form.collect().photos
+        form.add_photos([late])
+        form.mark_photos_saved(reordered)
+        assert form.collect().photos == [*reordered, late]
+        assert form.is_dirty() and form.photos_changed()
+
+        draft = form.collect()
+        form.load(draft, 1000)
+        form.mark_photos_saved(baseline)
+        assert form.saved_photos() == original
+        assert form.photos_changed()
+        form.mark_saved()
+        assert not form.photos_changed()
+        assert not form.is_dirty()
+        form.clear()
+        assert not form.photos_changed()
+    finally:
+        form.deleteLater()

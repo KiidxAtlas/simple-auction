@@ -21,7 +21,8 @@ from simple_auction.services import storage
 _guard = threading.Lock()
 _locks: dict[Path, threading.RLock] = {}
 # Last snapshot revision written per folder, to avoid rewriting it every poll.
-_written: dict[Path, object] = {}
+_written: dict[Path, tuple] = {}
+_generations: dict[Path, int] = {}
 
 
 def _lock(folder: Path) -> threading.RLock:
@@ -86,6 +87,7 @@ class Store:
         self.conflicts = folder / "conflicts"
         self._snapshot = folder / "snapshot.json"
         self._numbers = folder / "renumbered.json"
+        self._baselines = folder / "replay-baselines.json"
         # Kept until this computer's output history was uploaded with them.
         self._history_numbers = folder / "history-renumbered.json"
 
@@ -100,15 +102,46 @@ class Store:
             # A damaged copy is only a cache; the host still has the data.
             return None
 
-    def remember(self, snapshot: dict) -> None:
-        stamp = (snapshot["identity"], snapshot["revision"], snapshot.get("output"))
+    def generation(self) -> int:
         with self.lock:
+            return _generations.get(self.folder, 0)
+
+    def remember(self, snapshot: dict, generation: int | None) -> None:
+        stamp = (
+            snapshot["identity"],
+            snapshot["revision"],
+            snapshot.get("output"),
+            snapshot.get("photo_publication_pending"),
+        )
+        with self.lock:
+            # Do not let a poll begun before an acknowledged save rewind it.
+            if generation is not None and self.generation() != generation:
+                return
+            previous = _written.get(self.folder)
+            if previous is not None and snapshot["revision"] < previous[1]:
+                return
             if _written.get(self.folder) == stamp and self._snapshot.exists():
                 return
             storage.atomic_write(
                 self._snapshot, json.dumps(snapshot, allow_nan=False).encode()
             )
             _written[self.folder] = stamp
+
+    def remember_lot(self, auction: int, record: dict) -> None:
+        """Keep acknowledged saves visible without waiting for the next poll."""
+        with self.lock:
+            snapshot = self.cached()
+            if snapshot is None:
+                return
+            lots = snapshot["auctions"].setdefault(str(auction), [])
+            lots[:] = [lot for lot in lots if lot["lot_number"] != record["lot_number"]]
+            lots.append(record)
+            lots.sort(key=lambda lot: lot["lot_number"])
+            storage.atomic_write(
+                self._snapshot, json.dumps(snapshot, allow_nan=False).encode()
+            )
+            _written.pop(self.folder, None)
+            _generations[self.folder] = self.generation() + 1
 
     # -- outbox -------------------------------------------------------------
 
@@ -172,11 +205,28 @@ class Store:
         with self.lock:
             self._history_numbers.unlink(missing_ok=True)
 
+    def replay_baselines(self) -> dict:
+        try:
+            return json.loads(self._baselines.read_bytes())
+        except FileNotFoundError:
+            return {}
+
+    def keep_replay_baselines(self, baselines: dict) -> None:
+        with self.lock:
+            if baselines:
+                storage.atomic_write(
+                    self._baselines, json.dumps(baselines, allow_nan=False).encode()
+                )
+            else:
+                self._baselines.unlink(missing_ok=True)
+
     # -- conflicts ----------------------------------------------------------
 
     def keep_conflict(self, path: Path, entry: dict, error: str, photo) -> Path:
         """Keep an edit the host refused, with its photos, for manual recovery."""
         folder = self.conflicts / path.stem
+        if (folder / "edit.json").is_file():
+            return folder
         if entry["op"] == "save_lot":
             number = entry["lot"]["lot_number"]
             for index, digest in enumerate(entry["photos"]):
@@ -186,11 +236,26 @@ class Store:
                     storage.atomic_write(
                         folder / f"{number}{suffix}.jpg", source.read_bytes()
                     )
+        storage.atomic_write(folder / "unseen", b"")
         storage.atomic_write(
             folder / "edit.json",
             json.dumps({**entry, "error": error}, indent=2).encode(),
         )
         return folder
+
+    def unseen_conflicts(self) -> list[Path]:
+        with self.lock:
+            return [
+                marker.parent
+                for marker in sorted(self.conflicts.glob("*/unseen"))
+                if (marker.parent / "edit.json").is_file()
+            ]
+
+    def acknowledge_conflicts(self, folders: list[Path]) -> None:
+        with self.lock:
+            for folder in folders:
+                if folder.parent == self.conflicts:
+                    (folder / "unseen").unlink(missing_ok=True)
 
 
 def overlay(snapshot: dict, entries: list[tuple[Path, dict]]) -> dict:

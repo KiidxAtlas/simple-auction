@@ -14,6 +14,35 @@ log = logging.getLogger(__name__)
 lock = RLock()
 
 
+class RecoveryError(ValueError):
+    """An interrupted transaction has an unreadable or invalid manifest."""
+
+
+def _read_manifest(manifest: Path) -> list[dict]:
+    try:
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError) as e:
+        raise RecoveryError(f"Invalid save journal: {manifest.parent}") from e
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("path"), str)
+        or "\x00" in entry["path"]
+        or not Path(entry["path"]).is_absolute()
+        or "backup" not in entry
+        or (
+            entry["backup"] is not None
+            and (
+                not isinstance(entry["backup"], str)
+                or not entry["backup"].isascii()
+                or not entry["backup"].isdecimal()
+            )
+        )
+        for entry in entries
+    ):
+        raise RecoveryError(f"Invalid save journal: {manifest.parent}")
+    return entries
+
+
 def _sync_directory(path: Path) -> None:
     # POSIX needs the directory entry flushed as well as the file contents.
     # Windows does not allow opening directories with this interface.
@@ -69,7 +98,7 @@ def recover(journal: Path) -> None:
             return
         manifest = journal / "manifest.json"
         if manifest.exists() and not (journal / "committed").exists():
-            entries = json.loads(manifest.read_text(encoding="utf-8"))
+            entries = _read_manifest(manifest)
             for entry in entries:
                 path = Path(entry["path"])
                 if entry["backup"] is None:

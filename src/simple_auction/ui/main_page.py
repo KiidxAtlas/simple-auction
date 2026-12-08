@@ -138,6 +138,7 @@ class MainPage(QMainWindow):
         if state := self._ui_state.value("splitter"):
             self.splitter.restoreState(state)
         self.shipping = ShippingPage(config.data_dir / "shipping")
+        self.shipping.set_markup_rules(config.shipping_markup_rules)
         self.output = output.OutputLog(config.data_dir / output.FILE_NAME)
         self.output_page = OutputPage()
         self.output_page.refresh_requested.connect(self.refresh_output)
@@ -693,6 +694,7 @@ class MainPage(QMainWindow):
         auction_no = self.auction_no
         lot = self.form.collect_for_save()
         shown = self.form.collect()
+        photos_changed = self.form.photos_changed()
         self._autosave.stop()
         path = self._path(auction_no)
         details, images = self._details(auction_no), self._images_dir(auction_no)
@@ -703,7 +705,9 @@ class MainPage(QMainWindow):
                 lambda: (
                     self._save_shared_lot(auction_no, lot)
                     if self.shared
-                    else catalogue.save(path, details, images, lot)
+                    else catalogue.save(
+                        path, details, images, lot, photos_changed=photos_changed
+                    )
                 ),
             )
         except ExcelLockedError as e:
@@ -735,18 +739,20 @@ class MainPage(QMainWindow):
         unchanged = self.form.collect() == shown
         if photos != lot.photos and self.form.collect().photos == shown.photos:
             self.form.set_photos(photos)
+        self.form.mark_photos_saved(photos)
         if unchanged:
             self.form.mark_saved()
             self._show_saved_state()
         else:
             self._autosave.start(AUTOSAVE_MS)
+        lot = replace(lot, photos=photos)
         self.sidebar.update_lot(auction_no, lot)
         self._catalogue_lots.setdefault(auction_no, [])
         self._catalogue_lots[auction_no] = [
             lot if old.lot_number == lot.lot_number else old
             for old in self._catalogue_lots[auction_no]
         ]
-        self._track_progress(auction_no, replace(lot, photos=photos))
+        self._track_progress(auction_no, lot)
         self._review_current()
         self._release_phone_imports()
         self._recycle(removed, images)
@@ -1261,7 +1267,9 @@ class MainPage(QMainWindow):
                         Lot(**{k: v for k, v in data.items() if k != "photos"})
                         for data in snapshot["auctions"][str(auction_no)]
                     ]
-                    excel.export_lots(lots, destination)
+                    excel.export_lots(
+                        lots, destination, auctions_dir=self.config.auctions_dir
+                    )
 
                 self._io("Exporting shared auction…", shared_export)
             else:
@@ -1271,7 +1279,10 @@ class MainPage(QMainWindow):
                 self, strings.EXPORT, strings.EXPORT_ENCODING_UNSUPPORTED
             )
             return
-        except OSError, network.NetworkError:
+        except ValueError as e:
+            QMessageBox.critical(self, strings.EXPORT, str(e))
+            return
+        except ExcelLockedError, OSError, network.NetworkError:
             log.exception("Exporting auction %s failed", auction_no)
             QMessageBox.critical(self, strings.EXPORT, strings.EXPORT_FAILED)
             return
@@ -1468,6 +1479,7 @@ class MainPage(QMainWindow):
             self.config.start_at = None if chosen == from_files else chosen
             self.config.serial_links = dialog.serial_links()
             self.config.custom_fields = dialog.custom_fields()
+            self.config.shipping_markup_rules = dialog.shipping_markup_rules()
             self.config.title_fields = dialog.title_fields()
             self.config.desc_fields = dialog.desc_fields()
             conditions = dialog.conditions()
@@ -1488,6 +1500,7 @@ class MainPage(QMainWindow):
                 sharing=chosen_sharing,
                 history_access=chosen_access,
             ).save()
+            self.shipping.set_markup_rules(self.config.shipping_markup_rules)
             self.config.dark_mode = chosen_dark
             self.config.dyslexic_font = chosen_dyslexic
             self.config.font_size = chosen_size
@@ -1626,7 +1639,9 @@ class MainPage(QMainWindow):
             else:
                 self.shipping.set_connection(None, False)
                 self.shipping.reload(self.config.data_dir / "shipping")
-            self.network_status.hide()
+            self.network_status.setVisible(
+                bool((self._shared_snapshot or {}).get("photo_publication_pending"))
+            )
             self.reload_shared_button.hide()
             self._sharing_signature = signature
             if self._shared_snapshot is not None:
@@ -1764,6 +1779,16 @@ class MainPage(QMainWindow):
             if isinstance(self.client, network.LocalClient)
             else ("Hosting" if self.host else "Connected")
         )
+        if snapshot.get("photo_publication_pending"):
+            self.network_status.show()
+            self._net_status(state + " · Photos folder update pending")
+            self.network_status.setToolTip(
+                "Photos are saved in the shared catalogue. The regular Photos folder "
+                "could not be updated. The app will retry; check the host's Photos folder."
+            )
+            return
+        if self.config.sharing.mode == "off":
+            self.network_status.hide()
         self._net_status(
             state
             + (
@@ -1808,7 +1833,23 @@ class MainPage(QMainWindow):
                 # the open lot even if it can't be shown right now.
                 self._sync_results.append(worker.synced)
             if self._io_busy or self.shipping.busy or QApplication.activeModalWidget():
+                # The notices remain on disk until a poll can display them.
                 return
+            if worker.conflicts:
+                QMessageBox.warning(
+                    self,
+                    strings.SYNC_CONFLICTS_TITLE,
+                    strings.SYNC_CONFLICTS_BODY.format(
+                        folders="\n".join(str(path) for path in worker.conflicts)
+                    ),
+                )
+                store = worker.connection.store()
+                try:
+                    store.acknowledge_conflicts(worker.conflicts)
+                except OSError:
+                    log.warning(
+                        "Could not mark recovery notices as seen", exc_info=True
+                    )
             if worker.connection is not None and not isinstance(
                 self.client, network.LocalClient
             ):
@@ -1866,9 +1907,7 @@ class MainPage(QMainWindow):
         lot was given a different number."""
         results, self._sync_results = self._sync_results, []
         moved = False
-        conflicts = []
         for result in results:
-            conflicts += result["conflicts"]
             key = (self.auction_no, self.lot_no)
             if key in result["lots"]:
                 auction_no, lot_no = result["lots"][key]
@@ -1882,25 +1921,14 @@ class MainPage(QMainWindow):
             self._status(
                 strings.SYNCED_STATUS.format(count=strings.count(count, "edit"))
             )
-        if conflicts:
-            QMessageBox.warning(
-                self,
-                strings.SYNC_CONFLICTS_TITLE,
-                strings.SYNC_CONFLICTS_BODY.format(
-                    folders="\n".join(str(p) for p in conflicts)
-                ),
-            )
         return moved
 
-    def _offer_local_auctions(self, snapshot) -> None:
-        """Offer once per connection to copy this computer's spreadsheet
-        auctions that the shared catalogue doesn't have (see
-        network.unshared_auctions). Declined ones are asked about again only
-        after their workbook changes."""
+    def _offer_local_auctions(self, snapshot, *, retry=False) -> None:
+        """Offer new local auctions once per connection, and retry unfinished copies."""
         if (
             self.client is None
             or self.client.offline
-            or self._local_offer == self._sharing_signature
+            or (not retry and self._local_offer == self._sharing_signature)
         ):
             return
         self._local_offer = self._sharing_signature
@@ -1915,8 +1943,15 @@ class MainPage(QMainWindow):
             log.warning("Ignoring unreadable %s", seen_path, exc_info=True)
             seen = {}
         try:
+            pending = network.pending_local_copies(self.config, self.client.identity)
+
+            def offer(auction, timestamp):
+                return auction in pending or (
+                    not retry and seen.get(str(auction)) != timestamp
+                )
+
             found = network.unshared_auctions(self.config, snapshot)
-            found = {a: t for a, t in found.items() if seen.get(str(a)) != t}
+            found = {a: t for a, t in found.items() if offer(a, t)}
             if not found:
                 return
             deletions = self._io(
@@ -1928,7 +1963,7 @@ class MainPage(QMainWindow):
                 for a, t in network.unshared_auctions(
                     self.config, snapshot, deletions
                 ).items()
-                if seen.get(str(a)) != t
+                if offer(a, t)
             }
         except (OSError, network.NetworkError) as e:
             log.warning("Could not check for unshared auctions: %s", e)
@@ -1974,6 +2009,8 @@ class MainPage(QMainWindow):
             catalogue.CatalogueReadError,
         ) as e:
             QMessageBox.warning(self, strings.LOCAL_AUCTIONS_TITLE, str(e))
+            if network.pending_local_copies(self.config, client.identity):
+                self._status("Copy incomplete · use Reload from host to retry")
         else:
             self._status(
                 strings.LOCAL_AUCTIONS_COPIED.format(
@@ -2026,6 +2063,8 @@ class MainPage(QMainWindow):
             self._apply_snapshot(snapshot)
             if drafts:
                 self._status(f"Previous edits preserved in {drafts['backup']}")
+            if not self.client.offline:
+                self._offer_local_auctions(snapshot, retry=True)
         except (OSError, ValueError, network.NetworkError) as e:
             QMessageBox.warning(self, "Sharing", str(e))
 
@@ -2054,12 +2093,14 @@ class MainPage(QMainWindow):
             "auction": self.auction_no,
             "lot": lot,
             "lot_base": self._shared_base,
+            "lot_photo_base": self.form.saved_photos() if lot else [],
             "shipping": self.shipping.batch if self.shipping.dirty else None,
             "shipping_key": self.shipping.path,
             "shipping_base": self.shipping._shared_base,
         }
         # A durable copy also survives switching to a different host or quitting.
         serializable = dict(drafts)
+        serializable.pop("lot_photo_base")
         serializable["lot"] = (
             {**network.lot_data(lot), "photos": [str(p) for p in lot.photos]}
             if lot
@@ -2100,6 +2141,7 @@ class MainPage(QMainWindow):
             self.lot_no = drafts["lot"].lot_number
             self._shared_base = drafts["lot_base"]
             self.form.load(drafts["lot"], self.auction_no)
+            self.form.mark_photos_saved(drafts["lot_photo_base"])
             self.form._dirty = True
             self.form.set_save_state(
                 "error", "Unsaved edits preserved. Save again after reconnecting."

@@ -7,7 +7,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from simple_auction.models import Lot
-from simple_auction.services import backup, catalogue, excel, lot_details, storage
+from simple_auction.services import (
+    backup,
+    catalogue,
+    excel,
+    lot_details,
+    offline,
+    storage,
+)
 from simple_auction.services.config import Config
 from simple_auction.ui.backup_dialog import BackupDialog
 from simple_auction.ui.recovery_dialog import RecoveryDialog
@@ -191,6 +198,51 @@ def test_drafts_are_listed_previewed_and_exported_copy_only(
         assert [lot.title for lot in catalogue.load(workbook, details)] == [
             "Live title"
         ]
+    finally:
+        dialog.close()
+
+
+def test_acknowledged_rejected_edit_remains_previewable_and_exports_without_applying(
+    app, config, tmp_path, messages, monkeypatch
+):
+    store = offline.Store(config.data_dir / "shared-cache" / uuid4().hex / "offline")
+    photo = tmp_path / "cached.jpg"
+    photo.write_bytes(b"archived photo")
+    entry = {
+        "op": "save_lot",
+        "auction": 41000,
+        "lot": {"lot_number": 41000, "title": "My offline edit"},
+        "photos": ["cached"],
+    }
+    identity = uuid4().hex
+    archive = store.keep_conflict(
+        store.outbox / f"000000000001-{identity}.json",
+        entry,
+        "Host changed the lot",
+        lambda _: photo,
+    )
+    store.acknowledge_conflicts([archive])
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(out))
+
+    dialog = RecoveryDialog(config)
+    try:
+        dialog.source.setCurrentIndex(dialog.source.findData("rejected"))
+        assert dialog.items.count() == 1
+        dialog.items.setCurrentRow(0)
+        assert not dialog.restore_button.isEnabled()
+        text = dialog.preview.toPlainText()
+        assert "NOT applied" in text and "My offline edit" in text
+        assert "Host changed the lot" in text
+        dialog.export_selected()
+        copied = out / f"rejected-{identity}"
+        assert json.loads((copied / "edit.json").read_bytes()) == {
+            **entry,
+            "error": "Host changed the lot",
+        }
+        assert (copied / "photos" / "41000.jpg").read_bytes() == photo.read_bytes()
+        assert (archive / "edit.json").is_file()
     finally:
         dialog.close()
 

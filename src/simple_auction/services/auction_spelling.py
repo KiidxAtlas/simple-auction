@@ -282,5 +282,7 @@ def save_local(workbook, details, photos, expected, updated):
             raise ValueError(
                 "This lot changed or was deleted. Close this review and reopen it before saving."
             )
-        paths, removed = catalogue.save(workbook, details, photos, updated)
+        paths, removed = catalogue.save(
+            workbook, details, photos, updated, photos_changed=False
+        )
         return replace(updated, photos=paths), removed

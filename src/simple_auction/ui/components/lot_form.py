@@ -53,6 +53,7 @@ from simple_auction.services.listing import (
     title_case_name,
 )
 from simple_auction.services.lookup import LookupResult
+from simple_auction.services.research import valid_suggested_year
 from simple_auction.services.serial_links import (
     SerialLink,
     build_url,
@@ -350,6 +351,7 @@ class LotForm(QWidget):
         self._looked_up = ""  # last serial sent for lookup
         self._auction_no: int | None = None
         self._photos: list[Path] = []
+        self._saved_photos: list[Path] = []
         self._scratch: tempfile.TemporaryDirectory | None = None
         self._dirty = False
         self._loading = False
@@ -979,6 +981,7 @@ class LotForm(QWidget):
         self._lot = None
         self._auction_no = None
         self._photos = []
+        self._saved_photos = []
         self._dirty = False
         self.stack.setCurrentIndex(0)
         self.findings.set_findings([])
@@ -990,6 +993,7 @@ class LotForm(QWidget):
         self._lot = lot
         self._auction_no = auction_no
         self._photos = list(lot.photos)
+        self.mark_photos_saved(self._photos)
         self.subtitle.setText(
             strings.LOT_BREADCRUMB.format(auction=auction_no, lot=lot.lot_number)
         )
@@ -1086,8 +1090,21 @@ class LotForm(QWidget):
         return self._dirty and self._lot is not None
 
     def mark_saved(self) -> None:
+        self.mark_photos_saved(self._photos)
         self._dirty = False
         self.set_save_state("saved", strings.ALL_SAVED)
+
+    def saved_photos(self) -> list[Path]:
+        """A copy of the saved baseline for preserving an unsaved draft."""
+        return list(self._saved_photos)
+
+    def photos_changed(self) -> bool:
+        """Whether photo membership or order differs from the saved baseline."""
+        return self._photos != self._saved_photos
+
+    def mark_photos_saved(self, photos: list[Path]) -> None:
+        """Advance the photo baseline without overriding newer edits."""
+        self._saved_photos = list(photos)
 
     def set_photos(self, photos: list[Path]) -> None:
         """Swap in the saved photo paths without counting it as an edit."""
@@ -1656,6 +1673,10 @@ class LotForm(QWidget):
             "barrel_length": self.barrel_length,
         } | {CUSTOM_PREFIX + key: edit for key, edit in self._custom_inputs.items()}
         for key, value in values.items():
+            if key == "year":
+                value = value.strip()
+                if not valid_suggested_year(value):
+                    continue
             if (edit := fields.get(key)) is not None:
                 edit.setText(value)
                 edit.setCursorPosition(0)

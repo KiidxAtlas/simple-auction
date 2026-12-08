@@ -24,6 +24,7 @@ class NetworkSettings(QFrame):
     def __init__(self, settings: network.Sharing, parent=None):
         super().__init__(parent)
         self.setObjectName("settingsSection")
+        self._saved_sharing = settings
         self.identity = settings.share_id
         self._host_code = (
             settings.code
@@ -126,7 +127,7 @@ class NetworkSettings(QFrame):
         join_layout.addRow(test)
         layout.addWidget(self.join_panel)
         self.status = QLabel(
-            "Save once to remember this connection. Hosting and joining resume automatically when the app opens, including after updates or a reboot."
+            "Save to remember this connection and reconnect when the app opens. To stop reconnecting, turn off sharing or clear the saved host address, then click Save."
         )
         self.status.setWordWrap(True)
         self.status.setObjectName("hint")
@@ -147,16 +148,22 @@ class NetworkSettings(QFrame):
             if not self.enabled.isChecked()
             else ("host" if self.host_toggle.isChecked() else "join")
         )
+        address = self.address.text().strip()
+        if mode == "off" or (
+            mode == "join" and self._saved_sharing.mode == "join" and not address
+        ):
+            # Don't validate hidden host fields or keep a remote pairing when leaving.
+            return network.Sharing(port=self._saved_sharing.port, code=self._host_code)
         try:
             port = int(self.port.text())
         except ValueError:
             raise ValueError("Enter a host port between 1024 and 65535") from None
         result = network.Sharing(
             mode,
-            self.address.text().strip(),
+            address if mode == "join" else "",
             port,
             self._host_code
-            if mode in {"host", "off"}
+            if mode == "host"
             else (
                 self._join_code
                 if self._join_code and self.code.text() == self._join_display

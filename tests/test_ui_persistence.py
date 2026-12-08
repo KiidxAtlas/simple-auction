@@ -5,7 +5,14 @@ import pytest
 from PIL import Image, UnidentifiedImageError
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLineEdit,
+    QMessageBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 from simple_auction.models import Lot
 from simple_auction.services import catalogue, excel, storage
@@ -31,6 +38,98 @@ def window(app, tmp_path, monkeypatch):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_text_only_save_preserves_photos_that_were_unavailable_on_lot_open(
+    window, tmp_path
+):
+    window.create_auction()
+    auction, number = window.auction_no, window.lot_no
+    folder = window._images_dir(auction)
+    folder.mkdir(parents=True, exist_ok=True)
+    photo = folder / f"{number}.jpg"
+    Image.new("RGB", (100, 100), "blue").save(photo)
+    original = photo.read_bytes()
+    unplugged = tmp_path / "unplugged"
+    folder.rename(unplugged)
+    window._clear()
+    window.open_lot(auction, number)
+    assert window.form.collect().photos == []
+
+    unplugged.rename(folder)
+    window.form.title.setText("Edited title")
+    assert window.flush()
+    assert photo.read_bytes() == original
+    assert window.form.collect().photos == [photo]
+
+
+@pytest.mark.parametrize("other_auction", [False, True])
+def test_export_does_not_overwrite_a_managed_workbook(
+    window, monkeypatch, other_auction
+):
+    window.create_auction()
+    source = window.auction_no
+    window.form.serial.setText("keep me")
+    assert window.flush()
+    if other_auction:
+        window.create_auction()
+    destination = window._path(window.auction_no)
+    original = destination.read_bytes()
+    errors = []
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *_: (str(destination), "")
+    )
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args))
+
+    window.export_auction(source)
+
+    assert len(errors) == 1
+    assert destination.read_bytes() == original
+
+
+def test_locked_export_reports_failure_without_overwriting(
+    window, tmp_path, monkeypatch
+):
+    window.create_auction()
+    destination = tmp_path / "export.xlsx"
+    destination.write_bytes(b"previous export")
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("destination is locked")
+
+    errors = []
+    monkeypatch.setattr(storage, "atomic_write", locked)
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *_: (str(destination), "")
+    )
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args))
+
+    window.export_auction(window.auction_no)
+
+    assert len(errors) == 1
+    assert destination.read_bytes() == b"previous export"
+
+
+def test_bad_journal_reports_one_auction_without_hiding_healthy_lots(
+    window, monkeypatch
+):
+    window.create_auction()
+    healthy, number = window.auction_no, window.lot_no
+    bad = window._path(healthy + 1000)
+    excel.create_auction(bad)
+    journal = storage.journal_path(bad)
+    journal.mkdir()
+    manifest = journal / "manifest.json"
+    manifest.write_text("{")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+
+    window.refresh()
+
+    assert [lot.lot_number for lot in window._catalogue_lots[healthy]] == [number]
+    assert len(warnings) == 1
+    assert str(healthy + 1000) in warnings[0][2]
+    assert manifest.read_text() == "{"
 
 
 def test_worker_keeps_gui_events_alive_and_blocks_edits(app):
@@ -188,7 +287,7 @@ def test_failed_save_preserves_dirty_form_and_reports_actual_error(window, monke
     window.form.title.setText("Unsaved changes")
     before = window._path(window.auction_no).read_bytes()
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise UnidentifiedImageError("bad-photo.jpg is not an image")
 
     monkeypatch.setattr(catalogue, "save", fail)
@@ -233,9 +332,9 @@ def test_edits_made_while_saving_stay_unsaved(window, monkeypatch):
     window.form.title.setText("First")
     save = catalogue.save
 
-    def slow_save(*args):
+    def slow_save(*args, **kwargs):
         time.sleep(0.15)
-        return save(*args)
+        return save(*args, **kwargs)
 
     monkeypatch.setattr(catalogue, "save", slow_save)
     # e.g. a serial lookup result arriving while the save runs
@@ -258,9 +357,9 @@ def test_photo_arriving_during_save_is_not_replaced_by_saved_paths(
     window.form._mark_dirty()
     save = catalogue.save
 
-    def slow_save(*args):
+    def slow_save(*args, **kwargs):
         time.sleep(0.15)
-        return save(*args)
+        return save(*args, **kwargs)
 
     monkeypatch.setattr(catalogue, "save", slow_save)
 
@@ -280,7 +379,7 @@ def test_workbook_write_failure_uses_workbook_warning_and_retries(window, monkey
     window.create_auction()
     window.form.title.setText("Unsaved")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise excel.ExcelLockedError(window._path(window.auction_no))
 
     monkeypatch.setattr(catalogue, "save", fail)

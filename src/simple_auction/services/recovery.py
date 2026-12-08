@@ -122,11 +122,7 @@ def restore_local(config, identity):
         workbook = excel.auction_path(config.auctions_dir, auction)
         details = lot_details.details_path(config.data_dir, auction)
         storage.recover(storage.journal_path(workbook))
-        if kind == "auction" and (
-            workbook.exists()
-            or details.exists()
-            or config.auction_photos_dir(auction).exists()
-        ):
+        if kind == "auction" and (workbook.exists() or details.exists()):
             raise ValueError(
                 "Auction number is already in use; nothing was overwritten."
             )

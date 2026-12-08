@@ -39,6 +39,8 @@ KIND_NAMES = {
 }
 DRAFT_KIND = "draft"
 DRAFT_FOLDER = "shared-drafts"
+REJECTED_KIND = "rejected"
+LOCAL_EDIT_KINDS = {DRAFT_KIND, REJECTED_KIND}
 EMPTY_VALUES = ("", None, False, [], {})
 
 
@@ -78,7 +80,7 @@ class RecoveryDialog(QDialog):
         label = QLabel(
             "Deleted lots and auctions can be restored with their photos. Existing numbers are never overwritten.\n"
             "Previous saved revisions can be previewed and exported as snapshot.json and photos to a new folder; "
-            "copy text or add photos back manually. Unsaved drafts are never applied automatically."
+            "copy text or add photos back manually. Unsaved drafts and rejected offline edits are never applied automatically."
         )
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -91,6 +93,7 @@ class RecoveryDialog(QDialog):
             self.source.addItem("Shared host history", "shared")
         self.source.addItem("This computer's standalone history", "local")
         self.source.addItem("Unsaved drafts (not applied)", "drafts")
+        self.source.addItem("Rejected offline edits on this computer", REJECTED_KIND)
         self.source.currentIndexChanged.connect(self.reload)
         top.addWidget(self.source, 1)
         self.scope = QComboBox()
@@ -134,7 +137,7 @@ class RecoveryDialog(QDialog):
         self.export_button = QPushButton("&Export snapshot…")
         self.export_button.clicked.connect(self.export_selected)
         actions.addWidget(self.export_button)
-        drafts = QPushButton("Open unsaved drafts &folder")
+        drafts = QPushButton("Open saved edits &folder")
         drafts.clicked.connect(self.open_drafts)
         actions.addWidget(drafts)
         layout.addLayout(actions)
@@ -164,11 +167,13 @@ class RecoveryDialog(QDialog):
         self.show_button.setEnabled(bool(entry))
         if entry and entry["kind"] == DRAFT_KIND:
             self.export_button.setText("&Export draft copy…")
+        elif entry and entry["kind"] == REJECTED_KIND:
+            self.export_button.setText("&Export edit copy…")
         else:
             self.export_button.setText("&Export snapshot…")
         if entry is None:
             self.preview.setPlainText("")
-        elif entry["kind"] == DRAFT_KIND:
+        elif entry["kind"] in LOCAL_EDIT_KINDS:
             # Drafts are small local files, so they preview immediately.
             self._show_preview(entry)
         else:
@@ -224,23 +229,28 @@ class RecoveryDialog(QDialog):
     def _drafts_folder(self):
         return self.config.data_dir / DRAFT_FOLDER
 
-    def _draft_entries(self):
-        folder = self._drafts_folder()
-        if not folder.is_dir():
-            return []
+    def _draft_entries(self, source):
+        rejected = source == REJECTED_KIND
+        paths = (
+            (self.config.data_dir / "shared-cache").glob(
+                "*/offline/conflicts/*/edit.json"
+            )
+            if rejected
+            else self._drafts_folder().glob("*.json")
+        )
         entries = []
-        for path in folder.glob("*.json"):
+        for path in paths:
             try:
                 stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).astimezone()
             except OSError:
                 continue
             entry = {
-                "id": path.stem,
-                "kind": DRAFT_KIND,
+                "id": path.parent.name.rsplit("-", 1)[-1] if rejected else path.stem,
+                "kind": REJECTED_KIND if rejected else DRAFT_KIND,
                 "path": path,
                 "created": stamp.strftime("%Y-%m-%d %H:%M"),
                 "stamp": stamp,
-                "source": "drafts",
+                "source": source,
                 "auction": None,
                 "lot": None,
             }
@@ -251,6 +261,8 @@ class RecoveryDialog(QDialog):
                 entry["auction"] = draft.get("auction")
                 lot = draft.get("lot")
                 entry["lot"] = lot.get("lot_number") if isinstance(lot, dict) else None
+                if rejected and isinstance(lot, int):
+                    entry["lot"] = lot
             except OSError, ValueError, TypeError:
                 entry["unreadable"] = True
             entries.append(entry)
@@ -259,10 +271,11 @@ class RecoveryDialog(QDialog):
     def reload(self, *_):
         self.items.clear()
         source = self._mode()
-        self.scope.setEnabled(source != "drafts")
+        local_edit = source in {"drafts", REJECTED_KIND}
+        self.scope.setEnabled(not local_edit)
         try:
-            if source == "drafts":
-                entries = self.io(self._draft_entries)
+            if local_edit:
+                entries = self.io(lambda: self._draft_entries(source))
             else:
 
                 def load_history():
@@ -284,16 +297,25 @@ class RecoveryDialog(QDialog):
         self.selection_changed()
 
     def _row(self, entry):
-        if entry["kind"] == DRAFT_KIND:
+        if entry["kind"] in LOCAL_EDIT_KINDS:
+            rejected = entry["kind"] == REJECTED_KIND
             if entry.get("unreadable"):
-                text = f"{entry['created']} — Unreadable draft (cannot be shown or applied)"
+                warning = (
+                    "Unreadable rejected edit (not applied)"
+                    if rejected
+                    else "Unreadable draft (cannot be shown or applied)"
+                )
+                text = f"{entry['created']} — {warning}"
             else:
                 what = (
                     f"lot {entry['lot']}"
                     if entry["lot"] is not None
                     else "shipping changes"
+                    if entry["kind"] == DRAFT_KIND
+                    else "auction change"
                 )
-                text = f"{entry['created']} — Auction {entry['auction']} — Unsaved {what} (not applied)"
+                prefix = "Rejected offline edit: " if rejected else "Unsaved "
+                text = f"{entry['created']} — Auction {entry['auction']} — {prefix}{what} (not applied)"
         else:
             name = KIND_NAMES.get(entry["kind"], entry["kind"])
             text = f"{entry['created']} — Auction {entry['auction']} — {name}"
@@ -311,6 +333,8 @@ class RecoveryDialog(QDialog):
                 "No unsaved drafts. Drafts appear here when edits are kept because the shared host "
                 "changed or the app closed before they were saved."
             )
+        elif source == REJECTED_KIND:
+            message = "No rejected offline edits have been archived on this computer."
         elif (
             self.scope.currentData() is not None
             and self.scope.currentData()[0] == "lot"
@@ -338,7 +362,7 @@ class RecoveryDialog(QDialog):
             self.preview.setPlainText("")
             return
         try:
-            if entry["kind"] == DRAFT_KIND:
+            if entry["kind"] in LOCAL_EDIT_KINDS:
                 text = self.io(lambda: self._draft_text(entry))
             else:
                 payload = self.io(lambda: self._payload(entry["source"], entry["id"]))
@@ -382,18 +406,25 @@ class RecoveryDialog(QDialog):
     def _draft_text(self, entry):
         if entry.get("unreadable"):
             return (
-                "This draft file cannot be read, so its contents cannot be shown.\n"
-                "Nothing was applied. Open the drafts folder to keep or move the file."
+                "This saved edit file cannot be read, so its contents cannot be shown.\n"
+                "Nothing was applied. Open the saved edits folder to keep or move the file."
             )
         draft = json.loads(entry["path"].read_text(encoding="utf-8"))
         if not isinstance(draft, dict):
             raise TypeError("Draft contents are malformed")
         lot = draft.get("lot")
         lines = [
-            "Unsaved draft — NOT applied",
+            (
+                "Rejected offline edit"
+                if entry["kind"] == REJECTED_KIND
+                else "Unsaved draft"
+            )
+            + " — NOT applied",
             f"Saved: {entry['created']}",
             f"Auction: {draft.get('auction')}",
         ]
+        if entry["kind"] == REJECTED_KIND and draft.get("error"):
+            lines.append(f"Host refused this edit: {draft['error']}")
         if isinstance(lot, dict):
             lines.append(f"Lot: {lot.get('lot_number')}")
             lines.append(f"Lot photos saved with draft: {len(lot.get('photos') or [])}")
@@ -402,10 +433,10 @@ class RecoveryDialog(QDialog):
             lines.append("Shipping changes: saved with this draft")
         lines += [
             "",
-            "How to use this draft:",
+            "How to use this saved edit:",
             "1. Nothing here has been applied to your catalogue or the shared host.",
             "2. Check the current lot first; this draft may be older than the saved record.",
-            "3. Use “Export draft copy…” to save its text and photos to a new folder,",
+            f"3. Use “Export {'edit' if entry['kind'] == REJECTED_KIND else 'draft'} copy…” to save its text and photos to a new folder,",
             "   then copy the fields you need back into the lot yourself.",
         ]
         return "\n".join(lines)
@@ -453,7 +484,7 @@ class RecoveryDialog(QDialog):
         entry = self.selected()
         if not entry:
             return
-        if entry["kind"] == DRAFT_KIND:
+        if entry["kind"] in LOCAL_EDIT_KINDS:
             self._export_draft(entry)
             return
         folder = QFileDialog.getExistingDirectory(
@@ -497,14 +528,27 @@ class RecoveryDialog(QDialog):
         except ValueError, TypeError, AttributeError:
             QMessageBox.warning(self, "Export stopped", "Invalid draft identity")
             return
-        destination = Path(folder) / f"draft-{safe_id}"
+        rejected = entry["kind"] == REJECTED_KIND
+        destination = Path(folder) / (
+            f"rejected-{safe_id}" if rejected else f"draft-{safe_id}"
+        )
 
         def export():
-            # Copy bytes only; the draft is never parsed back into live records.
-            files = {Path("draft.json"): entry["path"].read_bytes()}
-            photos = entry["path"].with_suffix(".photos")
+            # Copy bytes only; an archived edit is never parsed back into live records.
+            files = {
+                Path(entry["path"].name if rejected else "draft.json"): entry[
+                    "path"
+                ].read_bytes()
+            }
+            photos = (
+                entry["path"].parent
+                if rejected
+                else entry["path"].with_suffix(".photos")
+            )
             if photos.is_dir():
-                for source in sorted(photos.iterdir()):
+                for source in sorted(
+                    photos.glob("*.jpg") if rejected else photos.iterdir()
+                ):
                     if source.is_file():
                         files[Path("photos") / source.name] = source.read_bytes()
             recovery.export_files(destination, files)
@@ -513,14 +557,20 @@ class RecoveryDialog(QDialog):
             self.io(export)
             QMessageBox.information(
                 self,
-                "Draft copy exported",
-                f"Draft text and photos saved to {destination}. It was NOT applied to your catalogue; "
+                "Edit copy exported" if rejected else "Draft copy exported",
+                f"Saved text and photos to {destination}. It was NOT applied to your catalogue; "
                 "copy the fields you need back into the lot after checking the current record.",
             )
         except (OSError, ValueError, TypeError) as e:
             QMessageBox.warning(self, "Export stopped", str(e))
 
     def open_drafts(self):
-        folder = self._drafts_folder()
+        if self._mode() == REJECTED_KIND:
+            entry = self.selected()
+            folder = (
+                entry["path"].parent if entry else self.config.data_dir / "shared-cache"
+            )
+        else:
+            folder = self._drafts_folder()
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))

@@ -1,5 +1,7 @@
 import csv
 import io
+import logging
+import os
 from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
@@ -9,6 +11,8 @@ from openpyxl.utils import get_column_letter
 
 from simple_auction.models import Lot
 from simple_auction.services import storage
+
+log = logging.getLogger(__name__)
 
 # The field mapping also recognizes headers used by older app workbooks.
 COLUMNS = [
@@ -93,17 +97,24 @@ def auction_path(folder: Path, auction_no: int) -> Path:
 
 
 def list_auctions(folder: Path) -> list[int]:
-    """Auction numbers, parsed from filenames like 41000.xlsx."""
+    """Discover auctions and retry each pending save independently."""
     with storage.lock:
-        if not folder.exists():
-            return []
+        unresolved = set()
         for journal in folder.glob(".*.xlsx.transaction"):
-            storage.recover(journal)
-        return sorted(
-            int(p.stem)
-            for p in folder.glob("*.xlsx")
-            if p.stem.isdigit() and not p.name.startswith("~$")
-        )
+            stem = journal.name.removeprefix(".").removesuffix(".xlsx.transaction")
+            if not stem.isdecimal():
+                continue
+            try:
+                storage.recover(journal)
+            except (storage.RecoveryError, OSError) as e:
+                # Keep the number visible so opening it reports the recovery problem.
+                log.warning("Cannot recover auction %s: %s", stem, e)
+                unresolved.add(int(stem))
+        return sorted(unresolved | {int(p.stem) for p in _auction_workbooks(folder)})
+
+
+def _auction_workbooks(folder: Path):
+    return (p for p in folder.glob("*.xlsx") if p.stem.isdecimal())
 
 
 def create_auction(path: Path) -> None:
@@ -141,7 +152,7 @@ def save_lot(path: Path, lot: Lot) -> None:
 
 def prepare_add(path: Path, lots: list[Lot]) -> tuple[bytes, list[Lot]]:
     with _edit_workbook(path) as wb:
-        existing = {c[0].value for c in wb.active.iter_rows(min_row=2)}
+        existing = {_lot_number(c[0].value) for c in wb.active.iter_rows(min_row=2)}
         added = []
         for lot in sorted(lots, key=lambda x: x.lot_number):
             if lot.lot_number not in existing:
@@ -158,7 +169,7 @@ def prepare_delete(path: Path, lot_numbers: set[int]) -> bytes:
         rows = [
             c[0].row
             for c in wb.active.iter_rows(min_row=2)
-            if c[0].value in lot_numbers
+            if _lot_number(c[0].value) in lot_numbers
         ]
         for row in reversed(rows):
             wb.active.delete_rows(row)
@@ -179,17 +190,53 @@ def delete_lots(path: Path, lot_numbers: set[int]) -> None:
         _write_data(path, prepare_delete(path, lot_numbers))
 
 
-def export_auction(path: Path, destination: Path) -> None:
-    """Export five lot columns as CSV or XLSX without editing the source workbook."""
+def validate_export_destination(destination: Path, auctions_dir: Path) -> None:
+    """Reject live workbook paths (including case, symlink and hard-link aliases)."""
+    resolved = destination.resolve()
+    folder = auctions_dir.resolve()
+    if any(
+        path.parent == folder
+        and path.suffix.lower() == ".xlsx"
+        and path.stem.isdecimal()
+        for path in (resolved, destination.absolute())
+    ) or any(_same_file(destination, path) for path in _auction_workbooks(folder)):
+        raise ValueError(
+            "Choose an export filename outside the live auction workbooks."
+        )
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except FileNotFoundError, NotADirectoryError:
+        return False
+
+
+def export_auction(
+    path: Path, destination: Path, *, auctions_dir: Path | None = None
+) -> None:
+    """Export lot columns as CSV or XLSX without editing the source workbook."""
     with _edit_workbook(path) as wb:
         if not path.exists():
             raise FileNotFoundError(path)
+        if _same_file(path, destination):
+            raise ValueError(
+                "Choose an export filename other than the source workbook."
+            )
+        validate_export_destination(destination, auctions_dir or path.parent)
         _export_rows(wb.active.values, destination)
 
 
-def export_lots(lots: list[Lot], destination: Path) -> None:
+def export_lots(
+    lots: list[Lot], destination: Path, *, auctions_dir: Path | None = None
+) -> None:
     """Export shared lots with the same columns and formats as a local auction."""
-    _export_rows([HEADERS, *map(_lot_to_row, lots)], destination)
+    with storage.lock:
+        if auctions_dir is not None:
+            validate_export_destination(destination, auctions_dir)
+        _export_rows([HEADERS, *map(_lot_to_row, lots)], destination)
 
 
 def _export_rows(rows, destination: Path) -> None:
@@ -199,7 +246,7 @@ def _export_rows(rows, destination: Path) -> None:
         data = _xlsx_data(rows)
     else:
         raise ValueError("Choose a CSV (.csv) or Excel (.xlsx) destination.")
-    _write_data(destination, data)
+    storage.atomic_write(destination, data)
 
 
 def _csv_data(rows) -> bytes:
@@ -263,7 +310,7 @@ def _put_lot(wb, lot: Lot) -> None:
     ws = wb.active
     row = _lot_to_row(lot)
     for cells in ws.iter_rows(min_row=2):
-        if cells[0].value == lot.lot_number:
+        if _lot_number(cells[0].value) == lot.lot_number:
             for cell, value in zip(cells, row):
                 cell.value = value
             break
@@ -299,6 +346,10 @@ def _lot_to_row(lot: Lot) -> list:
     return [getattr(lot, field) for _header, field, _old in COLUMNS]
 
 
+def _lot_number(value) -> int | None:
+    return int(value) if value is not None else None
+
+
 def _row_to_lot(row: tuple, headers=HEADERS) -> Lot:
     values = {
         field: value
@@ -309,7 +360,7 @@ def _row_to_lot(row: tuple, headers=HEADERS) -> Lot:
     condition = values.get("condition")
     book_no = values.get("book_no")
     return Lot(
-        lot_number=int(values["lot_number"]),
+        lot_number=_lot_number(values["lot_number"]),
         serial=values.get("serial") or "",
         condition=str(condition).strip() if condition is not None else "",
         title=values.get("title") or "",

@@ -2,6 +2,7 @@ import errno
 import json
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 from PIL import Image, UnidentifiedImageError
@@ -132,6 +133,30 @@ def test_photo_reorder_and_duplicate_keep_original_bytes(saved):
     assert [p.read_bytes() for p in out] == [b, a, b]
 
 
+def test_text_save_preserves_photos_that_were_unavailable_when_opened(saved):
+    workbook, details, photos, lot = saved
+    before = {p: p.read_bytes() for p in lot.photos}
+    offline = photos.with_name("offline-photos")
+    photos.rename(offline)
+    edited = replace(
+        lot, title="Text update", photos=image.lot_photo_files(lot.lot_number, photos)
+    )
+    offline.rename(photos)
+    out, removed = catalogue.save(
+        workbook, details, photos, edited, photos_changed=False
+    )
+    assert catalogue.load(workbook, details)[0].title == "Text update"
+    assert removed == {}
+    assert {p: p.read_bytes() for p in out} == before
+
+    out, removed = catalogue.save(
+        workbook, details, photos, edited, photos_changed=True
+    )
+    assert out == []
+    assert removed == before
+    assert not list(photos.iterdir())
+
+
 def test_cache_reuses_unchanged_workbooks_and_invalidates_sidecar(saved, monkeypatch):
     workbook, details, _, _ = saved
     cache = catalogue.Cache()
@@ -238,6 +263,23 @@ catalogue.save(workbook, details, photos, lot)
     assert excel.list_auctions(workbook.parent) == [41000]
     assert _snapshot(workbook, details, photos) == before
     assert not storage.journal_path(workbook).exists()
+
+
+@pytest.mark.parametrize("manifest", ["{", "{}", '[{"path": 42}]'])
+def test_discovery_isolates_bad_journal_and_keeps_auction_discoverable(saved, manifest):
+    workbook, details, _, lot = saved
+    bad_workbook = excel.auction_path(workbook.parent, 42000)
+    journal = storage.journal_path(bad_workbook)
+    journal.mkdir()
+    (journal / "manifest.json").write_text(manifest)
+
+    assert excel.list_auctions(workbook.parent) == [41000, 42000]
+    cache = catalogue.Cache()
+    assert cache.load(workbook, details)[0].title == lot.title
+    with pytest.raises(catalogue.CatalogueReadError, match="Invalid save journal"):
+        cache.load(bad_workbook, lot_details.details_path(details.parent, 42000))
+    assert (journal / "manifest.json").read_text() == manifest
+    assert not bad_workbook.exists()
 
 
 def test_recovery_handles_uncreated_destination_directories(tmp_path, monkeypatch):

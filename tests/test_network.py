@@ -260,20 +260,26 @@ def test_failed_photo_folder_update_keeps_shared_data_and_resumes_on_restart(
 
     with monkeypatch.context() as patch:
         patch.setattr(network.storage, "commit", disk_full)
-        with pytest.raises(network.NetworkError, match="catalogue was saved"):
-            client.save_lot(41000, lot, original)
-    with host.db.connect() as conn:
-        saved = host.db.get(conn, "lot", "41000/41000")
+        saved = client.save_lot(41000, lot, original)
+        assert record(client) == saved
+        assert client.snapshot()["photo_publication_pending"] == 1
+        restarted = network.LocalClient(network.Database(config), tmp_path / "restart")
+        assert record(restarted) == saved
+        assert restarted.snapshot()["photo_publication_pending"] == 1
+        assert restarted.materialize(saved).photos[0].is_file()
     expected = host.db.asset(saved["photos"][0]).read_bytes()
-    network.Database(config)
+    assert client.snapshot()["photo_publication_pending"] == 0
     assert (folder / "41000.jpg").read_bytes() == expected
 
     with monkeypatch.context() as patch:
         patch.setattr(network.storage, "commit", disk_full)
-        with pytest.raises(network.NetworkError, match="catalogue was saved"):
-            client.request("delete", auction=41000, numbers=None, expected=[saved])
+        assert client.request("delete", auction=41000, numbers=None, expected=[saved])
+        snapshot = client.snapshot()
+        assert snapshot["photo_publication_pending"] == 1
+        assert "41000" not in snapshot["auctions"]
     assert (folder / "41000.jpg").read_bytes() == expected
     network.Database(config)
+    assert client.snapshot()["photo_publication_pending"] == 0
     assert not (folder / "41000.jpg").exists()
     assert host.db.asset(saved["photos"][0]).read_bytes() == expected
 
@@ -377,6 +383,38 @@ def test_failed_export_rolls_back_ledger(clients, host, monkeypatch):
     assert clients[1].request("get_shipping", key=key) == original
     with host.db.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+
+
+def test_selected_customer_export_and_retry_keep_other_buyers_ready(clients):
+    a, b = clients
+    initial = save_batch(a, network.batch_data(batch()))
+    key = network.shipping_key(initial["auction"])
+    args = {
+        "key": key,
+        "id": uuid4().hex,
+        "expected": initial,
+        "measurements": False,
+        "buyer_ids": ["1"],
+    }
+    result = a.request("export_selected_shipping", **args)
+    assert b.request("export_selected_shipping", **args) == result
+    rows = list(
+        csv.DictReader(io.StringIO(base64.b64decode(result["csv"]).decode("utf-8-sig")))
+    )
+    assert len(rows) == 1 and rows[0]["Name"] == "Jane"
+    assert result["batch"]["buyers"][1] == initial["buyers"][1]
+    later = b.request(
+        "export_selected_shipping",
+        key=key,
+        id=uuid4().hex,
+        expected=result["batch"],
+        measurements=False,
+        buyer_ids=["2"],
+    )
+    rows = list(
+        csv.DictReader(io.StringIO(base64.b64decode(later["csv"]).decode("utf-8-sig")))
+    )
+    assert len(rows) == 1 and rows[0]["Name"] == "Sam"
 
 
 def test_pairing_identity_disconnect_and_input_boundaries(host, clients):
@@ -664,6 +702,162 @@ def test_offline_edit_refused_on_host_is_kept_and_does_not_block_queue(
     assert a.pending() == 0
 
 
+def test_rejected_notice_survives_disconnect_and_can_be_acknowledged(
+    config, clients, monkeypatch
+):
+    a, b = clients
+    original = record(a)
+    a.offline = True
+    mine = a.materialize(original)
+    mine.title = "Mine"
+    a.commit_lot(41000, mine, original)
+    a.new_lot(41000, config.step)
+    theirs = b.materialize(original)
+    theirs.title = "Theirs"
+    b.save_lot(41000, theirs, original)
+    a.offline = False
+    send = a.request
+
+    def disconnected(op, **args):
+        if op == "new_lot":
+            raise network.Unavailable("disconnected")
+        return send(op, **args)
+
+    monkeypatch.setattr(a, "request", disconnected)
+    with pytest.raises(network.Unavailable):
+        a.sync()
+    assert a.pending() == 1
+    restarted = network.Client(a.address, a.code, identity=a.identity, cache=a.cache)
+    [archive] = restarted.store().unseen_conflicts()
+    assert restarted.sync()["conflicts"] == []
+    assert restarted.store().unseen_conflicts() == [archive]
+    restarted.store().acknowledge_conflicts([archive])
+    assert a.store().unseen_conflicts() == []
+    assert json.loads((archive / "edit.json").read_text())["lot"]["title"] == "Mine"
+
+
+def test_acknowledged_save_remains_available_offline_after_stale_poll(
+    clients, tmp_path, monkeypatch
+):
+    a, _ = clients
+    original = record(a)
+    local_photo = tmp_path / "online.png"
+    Image.new("RGB", (160, 120), "red").save(local_photo)
+    saved_lot = a.materialize(original)
+    saved_lot.title = "Saved before disconnect"
+    saved_lot.photos = [local_photo]
+    poll = network.Client(a.address, a.code, identity=a.identity, cache=a.cache)
+    send = poll.request
+
+    def overlapping_save(op, **args):
+        stale = send(op, **args)
+        a.commit_lot(41000, saved_lot, original)
+        return stale
+
+    monkeypatch.setattr(poll, "request", overlapping_save)
+    assert record(poll)["title"] == saved_lot.title
+    restarted = network.Client(a.address, a.code, identity=a.identity, cache=a.cache)
+    restarted.offline = True
+    reopened = restarted.materialize(record(restarted))
+    assert reopened.title == saved_lot.title
+    assert len(reopened.photos) == 1 and reopened.photos[0].is_file()
+    assert restarted.pending() == 0
+
+
+@pytest.mark.parametrize("field", ["make", "title"])
+def test_dependent_offline_edit_keeps_merged_baseline_on_resume(
+    clients, tmp_path, monkeypatch, field
+):
+    a, b = clients
+    original = record(a)
+    a.offline = True
+    lot = a.materialize(original)
+    photo = tmp_path / "first.png"
+    Image.new("RGB", (160, 120), "blue").save(photo)
+    lot.photos = [photo]
+    first = a.commit_lot(41000, lot, original)
+    setattr(lot, field, "Second offline edit")
+    a.commit_lot(41000, lot, first)
+    theirs = b.materialize(original)
+    theirs.title = "Changed on host"
+    b.save_lot(41000, theirs, original)
+    a.offline = False
+    send = a.request
+
+    def disconnected(op, **args):
+        if op == "save_lot" and args["lot"]["make"] == "Second offline edit":
+            raise network.Unavailable("disconnected")
+        return send(op, **args)
+
+    if field == "make":
+        monkeypatch.setattr(a, "request", disconnected)
+        with pytest.raises(network.Unavailable):
+            a.sync()
+        assert a.pending() == 1
+        a = network.Client(a.address, a.code, identity=a.identity, cache=a.cache)
+    result = a.sync()
+    reopened = record(b)
+    assert reopened["title"] == theirs.title
+    assert reopened["photos"] == first["photos"]
+    assert a.pending() == 0
+    if field == "make":
+        assert result["conflicts"] == []
+        assert reopened["make"] == "Second offline edit"
+    else:
+        [archive] = result["conflicts"]
+        assert (
+            json.loads((archive / "edit.json").read_text())["lot"]["title"]
+            == "Second offline edit"
+        )
+
+
+@pytest.mark.parametrize("host_change", ["title", "title conflict", "photos"])
+def test_offline_photo_additions_after_host_edit(
+    config, clients, tmp_path, host_change
+):
+    a, b = clients
+    original = record(a)
+    photo = tmp_path / "offline.png"
+    Image.new("RGB", (160, 120), "green").save(photo)
+    a.offline = True
+    mine = a.materialize(original)
+    mine.photos.append(photo)
+    if host_change == "title conflict":
+        mine.title = "Edited offline"
+    saved = a.commit_lot(41000, mine, original)
+    [local_photo] = a.materialize(record(a)).photos
+    expected_bytes = local_photo.read_bytes()
+
+    theirs = b.materialize(original)
+    theirs.title = "Edited on the host"
+    if host_change == "photos":
+        other = tmp_path / "host.png"
+        Image.new("RGB", (160, 120), "blue").save(other)
+        theirs.photos.append(other)
+    host_save = b.save_lot(41000, theirs, original)
+
+    a.offline = False
+    result = a.sync()
+    reopened = record(a)
+    assert a.pending() == 0
+    assert reopened["title"] == host_save["title"]
+    published = config.auction_photos_dir(41000) / "41000.jpg"
+    if host_change != "title":
+        [kept] = result["conflicts"]
+        assert (kept / "41000.jpg").read_bytes() == expected_bytes
+        assert reopened["photos"] == host_save["photos"]
+        if host_change == "photos":
+            assert published.read_bytes() != expected_bytes
+        else:
+            assert not published.exists()
+    else:
+        assert result["conflicts"] == []
+        assert reopened["photos"] == saved["photos"]
+        assert published.read_bytes() == expected_bytes
+        [reopened_photo] = a.materialize(reopened).photos
+        assert reopened_photo.read_bytes() == expected_bytes
+
+
 def test_replayed_creation_after_lost_response_is_not_duplicated(host, clients):
     a, _ = clients
     first = a.request("new_lot", auction=41000, number=41005, request="lost-1")
@@ -711,3 +905,76 @@ def test_local_auctions_missing_from_shared_catalogue_are_found_and_copied(
     assert network.unshared_auctions(config, a.snapshot(), deletions) == {}
     # Copying again leaves the shared version alone.
     assert network.copy_local_auction(a, config, 52000) == 0
+
+
+def test_interrupted_copy_resumes_complete_lots_without_overwriting_shared_ones(
+    clients, tmp_path, monkeypatch
+):
+    from simple_auction.services.lot_details import details_path
+
+    a, b = clients
+    local = Config(
+        base_dir=tmp_path / "joining", photos_dir=tmp_path / "joining-photos"
+    )
+    auction = 52000
+    path = excel.auction_path(local.auctions_dir, auction)
+    excel.create_auction(path)
+    numbers = range(auction, auction + 3)
+    catalogue.add(
+        path,
+        details_path(local.data_dir, auction),
+        [Lot(n, title=f"Local {n}") for n in numbers],
+    )
+    photos = local.auction_photos_dir(auction)
+    photos.mkdir(parents=True)
+    for n, color in zip(numbers, ("red", "blue", "green"), strict=True):
+        Image.new("RGB", (160, 120), color).save(photos / f"{n}.jpg")
+    send = a.request
+
+    def interrupted(op, **args):
+        if op == "copy_local_lot" and args["lot"]["lot_number"] == auction + 1:
+            raise network.Unavailable("disconnected")
+        return send(op, **args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(a, "request", interrupted)
+        with pytest.raises(network.Unavailable):
+            network.copy_local_auction(a, local, auction)
+    first = lots_of(b, auction)[auction]
+    assert len(first["photos"]) == 1
+    assert set(network.unshared_auctions(local, a.snapshot())) == {auction}
+    first_edit = b.materialize(first)
+    first_edit.title = "Already copied, then updated"
+    updated = b.save_lot(auction, first_edit, first)
+    b.request(
+        "import_lots",
+        auction=auction,
+        lots=[network.lot_data(Lot(auction + 2, title="Shared only"))],
+    )
+    unrelated = lots_of(b, auction)[auction + 2]
+
+    restarted = network.Client(a.address, a.code, identity=a.identity, cache=a.cache)
+    network.copy_local_auction(restarted, local, auction)
+    final = lots_of(b, auction)
+    assert final[auction] == updated
+    assert len(final[auction + 1]["photos"]) == 1
+    assert final[auction + 2] == unrelated
+    assert network.unshared_auctions(local, restarted.snapshot()) == {}
+
+
+def test_old_host_copy_requires_an_update_before_recording_progress(
+    config, clients, monkeypatch
+):
+    a, _ = clients
+    send = a.request
+
+    def old_host(op, **args):
+        assert op == "snapshot"
+        response = send(op, **args)
+        response.pop("atomic_local_copy")
+        return response
+
+    monkeypatch.setattr(a, "request", old_host)
+    with pytest.raises(network.NetworkError, match="Update Simple Auction on the host"):
+        network.copy_local_auction(a, config, 41000)
+    assert network.pending_local_copies(config, a.identity) == set()

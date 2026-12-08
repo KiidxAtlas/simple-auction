@@ -78,6 +78,60 @@ def poll(window):
     assert window._poll_worker is None
 
 
+def test_shared_photos_folder_warning_does_not_hide_saved_photos(
+    windows, host, tmp_path, monkeypatch
+):
+    a, b = windows
+    a.create_auction()
+    photo = tmp_path / "new.png"
+    Image.new("RGB", (100, 100), "blue").save(photo)
+    publish = host.db._publish_photos
+
+    def unavailable(*_args):
+        raise PermissionError("Photos directory is unavailable")
+
+    monkeypatch.setattr(host.db, "_publish_photos", unavailable)
+    a.form.set_photos([photo])
+    a.form._mark_dirty()
+    assert a.flush()
+    poll(b)
+    assert "Photos folder update pending" in b.network_status.text()
+    b.open_lot(a.auction_no, a.lot_no)
+    [saved] = b.form.collect().photos
+    with Image.open(saved) as image:
+        assert image.getpixel((0, 0))[2] > 200
+
+    monkeypatch.setattr(host.db, "_publish_photos", publish)
+    poll(b)
+    assert "Photos folder update pending" not in b.network_status.text()
+    assert (host.db.config.auction_photos_dir(a.auction_no) / saved.name).is_file()
+
+
+def test_archived_offline_edit_is_reported_once_even_without_host(windows, monkeypatch):
+    _, page = windows
+    store = page.client.store()
+    edit = {"op": "new_lot", "auction": 41000, "lot": 41001}
+    path = store.add(edit)
+    archive = store.keep_conflict(path, edit, "Lot no longer available", None)
+    path.unlink()
+
+    def disconnected(*_args, **_kwargs):
+        raise network.Unavailable("Host disconnected")
+
+    monkeypatch.setattr(network.Client, "request", disconnected)
+    monkeypatch.setattr(network, "find_hosts", lambda *_a, **_k: [])
+    notices = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: notices.append(_args))
+
+    poll(page)
+    poll(page)
+
+    assert [notice[1] for notice in notices] == [strings.SYNC_CONFLICTS_TITLE]
+    assert str(archive) in notices[0][2]
+    assert (archive / "edit.json").exists()
+    assert store.unseen_conflicts() == []
+
+
 EXCEL_HEADERS = ["Lot Number", "Title", "Description", "Owner", "Book Number"]
 
 
@@ -441,8 +495,9 @@ def test_disconnected_client_can_open_settings_and_keep_unsaved_draft(
     assert b.flush()
 
 
+@pytest.mark.parametrize("buyer_ids", [None, ["1"]])
 def test_pending_export_can_be_recovered_after_restarting_shipping_page(
-    windows, tmp_path, monkeypatch
+    windows, tmp_path, monkeypatch, buyer_ids
 ):
     a, _ = windows
     data = network.batch_data(batch())
@@ -456,14 +511,17 @@ def test_pending_export_can_be_recovered_after_restarting_shipping_page(
     def lose_response(op, **args):
         nonlocal dropped
         result = actual_request(op, **args)
-        if op == "export_shipping" and not dropped:
+        if op in {"export_shipping", "export_selected_shipping"} and not dropped:
             dropped = True
             raise network.NetworkError("Lost export response")
         return result
 
     monkeypatch.setattr(a.client, "request", lose_response)
     with pytest.raises(network.NetworkError):
-        page._export_batch(tmp_path / "lost.csv", False)
+        page._export_batch(tmp_path / "lost.csv", False, buyer_ids)
+    assert (
+        json.loads(page._pending_export_path().read_bytes())["buyer_ids"] == buyer_ids
+    )
     monkeypatch.setattr(a.client, "request", actual_request)
     restarted = main_page.ShippingPage(page.folder)
     restarted.set_connection(a.client, True)
@@ -473,7 +531,9 @@ def test_pending_export_can_be_recovered_after_restarting_shipping_page(
         assert restarted.export_button.isEnabled()
         assert "Recover" in restarted.export_button.text()
         recovered = restarted._export_batch(tmp_path / "recovered.csv", False)
-        assert all(p.exported_at for b in recovered.buyers for p in b.packages)
+        assert recovered.buyers[0].packages[0].exported_at
+        assert bool(recovered.buyers[1].packages[0].exported_at) == (buyer_ids is None)
+        assert not restarted.export_selected_button.isEnabled()
         assert (tmp_path / "recovered.csv").exists()
         assert not restarted._pending_export_path().exists()
     finally:
@@ -796,8 +856,9 @@ def test_joining_computer_is_offered_its_own_hidden_auctions(windows, monkeypatc
 
 
 @pytest.mark.parametrize("host_up", [True, False])
+@pytest.mark.parametrize("remove_host", ["turn off sharing", "clear saved address"])
 def test_disabling_sharing_in_settings_is_not_reconnected_after_restart(
-    app, host, tmp_path, monkeypatch, host_up
+    app, host, tmp_path, monkeypatch, host_up, remove_host
 ):
     save = Config.save
     monkeypatch.setattr(
@@ -825,14 +886,23 @@ def test_disabling_sharing_in_settings_is_not_reconnected_after_restart(
             host.close = lambda: None  # the fixture would stop it again
 
         def disable(dialog):
-            dialog.network.enabled.setChecked(False)
+            if remove_host == "clear saved address":
+                dialog.network.address.clear()
+            else:
+                dialog.network.enabled.setChecked(False)
+                dialog.network.port.clear()  # Hidden host settings cannot block turning sharing off.
             dialog.accept()
             return dialog.result()
 
         monkeypatch.setattr(SettingsDialog, "exec", disable)
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
         page.open_settings()
+        assert not warnings
         saved = Config.load(path).sharing
         assert saved.mode == "off"
+        assert saved.address == ""
+        assert saved.share_id == ""
         assert page.config.sharing.mode == "off"
         assert page.host is None
         page.close()

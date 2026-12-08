@@ -279,6 +279,11 @@ def autofill_schema(custom_fields: list[CustomField]) -> dict:
     }
 
 
+def valid_suggested_year(value: str) -> bool:
+    """Whether a proposed year is an exact four-digit catalogue value."""
+    return len(value) == 4 and value.isascii() and value.isdecimal()
+
+
 def parse_autofill(text: str, custom_fields: list[CustomField]) -> dict[str, str]:
     """Suggestions from Gemini's JSON: {Lot attribute, or a custom field's
     title key ("custom:<id>"): value}.
@@ -296,7 +301,7 @@ def parse_autofill(text: str, custom_fields: list[CustomField]) -> dict[str, str
         value = data.get(key)
         if not isinstance(value, str) or not (value := " ".join(value.split())):
             continue
-        if target == "year" and not (value.isdigit() and len(value) == 4):
+        if target == "year" and not valid_suggested_year(value):
             continue
         if target == "gun_type":
             value = next(

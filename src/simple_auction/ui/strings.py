@@ -405,9 +405,17 @@ OFFLINE_NOTHING_PENDING = "Offline · working from the last synced catalogue"
 SYNCED_STATUS = "Back online · {count} synced"
 SAVED_OFFLINE = "Saved on this computer · syncs when the host is back"
 SYNC_CONFLICTS_TITLE = "Some offline edits were not applied"
-SYNC_CONFLICTS_BODY = "Someone changed or deleted these lots on the host while you were offline, so your versions were not applied. They are kept with their photos in:\n\n{folders}"
+SYNC_CONFLICTS_BODY = (
+    "Some changes could not be applied to the shared catalogue. To preview or export "
+    "them with their photos, open Recovery and choose Rejected offline edits on this computer. "
+    "The originals are kept in:\n\n{folders}"
+)
 LOCAL_AUCTIONS_TITLE = "Auctions on this computer"
-LOCAL_AUCTIONS_BODY = "These auctions are saved on this computer but are not in the shared catalogue, so they are not shown:\n\n{auctions}\n\nCopy them, with their photos, to the shared catalogue? The spreadsheets on this computer are not changed."
+LOCAL_AUCTIONS_BODY = (
+    "These auctions are saved on this computer and have not been fully copied to the shared catalogue:\n\n"
+    "{auctions}\n\nCopy them with their photos? Existing shared lots and the spreadsheets on this "
+    "computer will not be overwritten."
+)
 LOCAL_AUCTIONS_COPY = "Copy to Shared Catalogue"
 LOCAL_AUCTIONS_LATER = "Not Now"
 LOCAL_AUCTIONS_COPIED = "{count} copied to the shared catalogue"

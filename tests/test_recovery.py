@@ -67,6 +67,27 @@ def test_local_auction_recovery_and_collision(saved):
         recovery.restore_local(config, entry["id"])
 
 
+def test_local_auction_recovery_preserves_unrelated_files(saved):
+    config, workbook, details, photos, lot = saved
+    original = lot.photos[0].read_bytes()
+    unrelated = {
+        photos / "notes.txt": b"Notes",
+        photos / "notes.jpg": b"Reference",
+        photos / "42001.jpg": b"Unrelated lot photo",
+    }
+    for path, data in unrelated.items():
+        path.write_bytes(data)
+
+    catalogue.delete_auction(workbook, details, photos)
+    assert not lot.photos[0].exists()
+    assert {p: p.read_bytes() for p in unrelated} == unrelated
+    entry = recovery.list_local(config)[0]
+    recovery.restore_local(config, entry["id"])
+    assert catalogue.load(workbook, details)[0].title == lot.title
+    assert lot.photos[0].read_bytes() == original
+    assert {p: p.read_bytes() for p in unrelated} == unrelated
+
+
 def test_removed_photos_and_text_revision_export_without_overwrite(saved, tmp_path):
     config, workbook, details, photos, lot = saved
     raw = lot.photos[0].read_bytes()

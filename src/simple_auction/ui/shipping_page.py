@@ -2,7 +2,6 @@
 
 import base64
 import json
-from copy import deepcopy
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -36,9 +36,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from simple_auction.services import network, shipping, storage
+from simple_auction.services import network, shipping, shipping_pricing, storage
+from simple_auction.services.fedex_rates import RateSettings
 from simple_auction.ui import strings, theme
 from simple_auction.ui.background import run_io
+from simple_auction.ui.fedex_quote import FedExQuote
+from simple_auction.ui.shipping_export_dialog import ShippingExportDialog
 from simple_auction.ui.shipping_import_dialog import ShippingImportDialog
 
 
@@ -58,6 +61,20 @@ class ShippingPage(QWidget):
         self._quiet = False
         self._buyer_index = -1
         self._package_index = 0
+        self._markup_rules = []
+        self._fedex = None
+        self._quote_setup_error = ""
+        try:
+            if settings := RateSettings.from_env():
+                self._fedex = FedExQuote(settings, self)
+        except ValueError as error:
+            self._quote_setup_error = str(error)
+        self._quote_box = None
+        self._quote_status = ""
+        self._quote_timer = QTimer(self)
+        self._quote_timer.setSingleShot(True)
+        self._quote_timer.setInterval(450)
+        self._quote_timer.timeout.connect(self._request_fedex_quote)
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(lambda: self.flush(warn=False))
@@ -265,13 +282,17 @@ class ShippingPage(QWidget):
         )
         self.buyers.currentCellChanged.connect(self._select_buyer)
         queue_layout.addWidget(self.buyers, 1)
-        # Exporting covers the whole auction, so it lives with the queue.
+        # Keep both all-ready and selected-customer exports with the queue.
         self.export_button = QPushButton("Export to Pirate Ship…")
         self.export_button.setObjectName("primary")
         self.export_button.setMinimumHeight(40)
         theme.set_icon(self.export_button, "export", "accent_text")
         self.export_button.clicked.connect(self.export_report)
         queue_layout.addWidget(self.export_button)
+        self.export_selected_button = QPushButton("Export selected customers…")
+        self.export_selected_button.setMinimumHeight(40)
+        self.export_selected_button.clicked.connect(self.export_selected)
+        queue_layout.addWidget(self.export_selected_button)
         self.splitter.addWidget(queue)
 
         review = QWidget()
@@ -395,6 +416,54 @@ class ShippingPage(QWidget):
             group.addWidget(self.measurements[key])
             dimensions.addLayout(group)
         packing.addLayout(dimensions)
+        prices = QGridLayout()
+        self.ordinary_box = QCheckBox("Ordinary merchandise only")
+        self.ordinary_box.setToolTip(
+            "Leave unchecked for firearms, ammunition, dangerous goods, or uncertain contents."
+        )
+        self.signature = QComboBox()
+        self.signature.setAccessibleName("FedEx signature option")
+        for label, value in (
+            ("No extra signature option", ""),
+            ("Direct signature required", "DIRECT"),
+            ("Adult signature required", "ADULT"),
+        ):
+            self.signature.addItem(label, value)
+        prices.addWidget(self.ordinary_box, 3, 0, 1, 2)
+        prices.addWidget(self.signature, 4, 0, 1, 2)
+        self.ordinary_box.setVisible(self._fedex is not None)
+        self.signature.setVisible(self._fedex is not None)
+        self.ordinary_box.toggled.connect(self._refresh_quote)
+        self.signature.currentIndexChanged.connect(self._refresh_quote)
+        quote_label = QLabel("Carrier quote (USD)")
+        self.postage_quote = QLineEdit()
+        self.postage_quote.setPlaceholderText("Enter quote")
+        self.postage_quote.setMaxLength(24)
+        quote_label.setBuddy(self.postage_quote)
+        if self._fedex or self._quote_setup_error:
+            quote_label.setText("FedEx estimate (USD)")
+            self.postage_quote.setReadOnly(True)
+            self.postage_quote.setPlaceholderText("—")
+        price_label = QLabel("With markup (USD)")
+        self.marked_up_price = QLabel("—")
+        self.marked_up_price.setAccessibleName("Box price with markup")
+        self.marked_up_price.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        prices.addWidget(quote_label, 0, 0)
+        prices.addWidget(price_label, 0, 1)
+        prices.addWidget(self.postage_quote, 1, 0)
+        prices.addWidget(self.marked_up_price, 1, 1)
+        self.quote_hint = QLabel()
+        self.quote_hint.setObjectName("hint")
+        self.quote_hint.setWordWrap(True)
+        prices.addWidget(self.quote_hint, 2, 0, 1, 2)
+        packing.addLayout(prices)
+        self.postage_quote.textChanged.connect(self._refresh_price)
+        if self._fedex:
+            self._fedex.succeeded.connect(self._fedex_quote_received)
+            self._fedex.failed.connect(self._set_quote_status)
+        self._refresh_price()
         package_layout.addWidget(self.packing_panel)
         self.items_card = QFrame()
         self.items_card.setObjectName("shippingCard")
@@ -463,7 +532,9 @@ class ShippingPage(QWidget):
             if key == "country":
                 edit.setMaxLength(2)
                 edit.setPlaceholderText("US, CA, GB…")
-            edit.textChanged.connect(self._address_changed)
+            edit.textChanged.connect(
+                lambda text, field=key: self._address_changed(field, text)
+            )
             self.address[key] = edit
             group_layout.addWidget(edit)
             address_grid.addWidget(group, row, column, 1, span)
@@ -546,11 +617,11 @@ class ShippingPage(QWidget):
         )
         result_layout.addWidget(self.open_ship)
         layout.addWidget(self.export_result)
-        layout.addWidget(self.export_result)
         fields = list(self.measurements.values())
         for previous, following in pairwise(fields):
             QWidget.setTabOrder(previous, following)
-        QWidget.setTabOrder(fields[-1], self.ready_next)
+        QWidget.setTabOrder(fields[-1], self.postage_quote)
+        QWidget.setTabOrder(self.postage_quote, self.ready_next)
         fields[-1].returnPressed.connect(self._ready_and_next)
         self._update_summary()
         self._fill_editor()
@@ -656,10 +727,40 @@ class ShippingPage(QWidget):
             default=None,
         )
 
+    def _shared_exports(self):
+        references = {
+            p.exported_file: p.exported_at
+            for b in self.batch.buyers
+            for p in b.packages
+            if p.exported_at and p.exported_file.startswith("shared:")
+        }
+        return sorted(
+            references.items(), key=lambda entry: (entry[1], entry[0]), reverse=True
+        )
+
     def _open_export_folder(self):
         if package := self._last_export():
             if self.shared:
-                self.download_export(package.exported_file)
+                exports = self._shared_exports()
+                reference = package.exported_file
+                if len(exports) > 1:
+                    labels = [
+                        f"{i}. {timestamp[:19].replace('T', ' ')} UTC"
+                        for i, (_, timestamp) in enumerate(exports, 1)
+                    ]
+                    label, accepted = QInputDialog.getItem(
+                        self,
+                        "Download Pirate Ship CSV",
+                        "Export (newest first):",
+                        labels,
+                        editable=False,
+                    )
+                    if not accepted:
+                        return
+                    reference = exports[labels.index(label)][0]
+                elif exports:
+                    reference = exports[0][0]
+                self.download_export(reference)
                 return
             QDesktopServices.openUrl(
                 QUrl.fromLocalFile(str(Path(package.exported_file).parent))
@@ -790,13 +891,25 @@ class ShippingPage(QWidget):
         self.notice.setText("Buyers imported. Check their addresses, then export.")
         self._fill_buyers()
 
-    def _fill_buyers(self):
+    def _fill_buyers(self, buyer_id=None, package_id=None):
         self._buyer_index = -1
+        self._package_index = 0
         with QSignalBlocker(self.buyers):
             self.buyers.setRowCount(len(self.batch.buyers) if self.batch else 0)
             if self.batch:
                 for row in range(len(self.batch.buyers)):
                     self._buyer_row(row)
+                    if self.batch.buyers[row].id == buyer_id:
+                        self.buyers.setCurrentCell(row, 0)
+                        self._buyer_index = row
+                        self._package_index = next(
+                            (
+                                i
+                                for i, p in enumerate(self.batch.buyers[row].packages)
+                                if p.id == package_id
+                            ),
+                            0,
+                        )
         self.editor.setEnabled(False)
         self._update_summary()
         self._filter()
@@ -973,6 +1086,8 @@ class ShippingPage(QWidget):
             self.address_summary.clear()
             self.lots.clear()
             self.validation.clear()
+            self.postage_quote.clear()
+            self._reset_quote_box()
             return
         self._quiet = True
         try:
@@ -1060,9 +1175,100 @@ class ShippingPage(QWidget):
             self.remove_box.setEnabled(
                 not buyer.pickup and not package.exported_at and len(buyer.packages) > 1
             )
+            self.postage_quote.setEnabled(not buyer.pickup and not package.exported_at)
         finally:
             self._quiet = False
         self._validation()
+        self._reset_quote_box(buyer, package)
+
+    def _reset_quote_box(self, buyer=None, package=None):
+        if not self._fedex:
+            self._refresh_quote()
+            return
+        key = (
+            (
+                self.path,
+                buyer.id,
+                package.id,
+                tuple((lot, buyer.lots.get(lot)) for lot in package.lots),
+            )
+            if package
+            else None
+        )
+        if key != self._quote_box:
+            self._quote_box = key
+            with QSignalBlocker(self.ordinary_box), QSignalBlocker(self.signature):
+                self.ordinary_box.setChecked(False)
+                self.signature.setCurrentIndex(0)
+        self._refresh_quote()
+
+    def _refresh_quote(self, *_args):
+        if not self._fedex:
+            self.postage_quote.clear()
+            return
+        self._quote_timer.stop()
+        self._fedex.cancel()
+        buyer, package = self._buyer(), self._package()
+        available = bool(
+            package and buyer and not buyer.pickup and not package.exported_at
+        )
+        self.ordinary_box.setEnabled(available)
+        self.signature.setEnabled(available and self.ordinary_box.isChecked())
+        if not available:
+            text = "FedEx estimates are for boxes still being packed."
+        elif not self.ordinary_box.isChecked():
+            text = "Needs review — confirm this box contains only ordinary merchandise."
+        elif buyer.country.upper() != "US" or shipping.problems(buyer, package):
+            text = "Complete the U.S. address and box details for a FedEx estimate."
+        else:
+            text = "Getting FedEx estimate…"
+            self._quote_timer.start()
+        self._set_quote_status(text)
+
+    def _request_fedex_quote(self):
+        buyer, package = self._buyer(), self._package()
+        if buyer and package:
+            payload = self._fedex.settings.payload(
+                buyer, package, self.signature.currentData()
+            )
+            self._fedex.request(payload)
+
+    def _set_quote_status(self, status):
+        self._quote_status = status
+        self.postage_quote.clear()
+        self._refresh_price()
+
+    def _fedex_quote_received(self, amount):
+        self.postage_quote.setText(f"${amount}")
+
+    def set_markup_rules(self, rules):
+        self._markup_rules = rules
+        self._refresh_price()
+
+    def _refresh_price(self):
+        self.marked_up_price.setText("—")
+        cost = self.postage_quote.text().strip()
+        if not cost:
+            self.quote_hint.setText(
+                self._quote_setup_error
+                or self._quote_status
+                or "Manual quote for this box; not saved."
+            )
+            return
+        try:
+            total, percent = shipping_pricing.quote(
+                cost.removeprefix("$"), self._markup_rules
+            )
+        except ValueError as error:
+            self.quote_hint.setText(str(error))
+            return
+        self.marked_up_price.setText(f"${total:.2f}")
+        detail = (
+            "No matching rule; no markup." if percent is None else f"{percent}% markup"
+        )
+        if self._fedex:
+            detail = f"{self._fedex.settings.service.replace('_', ' ').title()} estimate · {detail}"
+        self.quote_hint.setText(detail)
 
     def _fill_header(self, buyer):
         boxes = len(buyer.packages)
@@ -1137,22 +1343,19 @@ class ShippingPage(QWidget):
         self._update_summary()
         self._validation()
 
-    def _address_changed(self):
+    def _address_changed(self, key, text):
         if self._quiet or not (buyer := self._buyer()):
             return
-        for key, edit in self.address.items():
-            setattr(
-                buyer,
-                key,
-                edit.text().strip().upper()
-                if key == "country"
-                else edit.text().strip(),
-            )
+        value = text.strip().upper() if key == "country" else text.strip()
+        if value == getattr(buyer, key):
+            return
+        setattr(buyer, key, value)
         self._address_summary()
         for package in buyer.packages:
             if not package.exported_at:
                 package.packed = False
         self._changed()
+        self._refresh_quote()
 
     def _pickup_changed(self, value):
         if self._quiet or not (buyer := self._buyer()):
@@ -1175,6 +1378,7 @@ class ShippingPage(QWidget):
         )
         package.packed = False
         self._changed()
+        self._refresh_quote()
 
     def _lot_changed(self, item):
         if self._quiet:
@@ -1228,10 +1432,11 @@ class ShippingPage(QWidget):
         pending = self._pending_export_path()
         recoverable = pending is not None and pending.exists()
         self.export_button.setEnabled(count > 0 or recoverable)
+        self.export_selected_button.setEnabled(count > 0 and not recoverable)
         self.queue_count.setText(str(len(self.batch.buyers)) if self.batch else "0")
         unit = "box" if count == 1 else "boxes"
         self.export_button.setText(
-            f"Export {count} {unit}…" if count else "Export to Pirate Ship…"
+            f"Export all ready: {count} {unit}…" if count else "Export to Pirate Ship…"
         )
         if recoverable:
             self.export_button.setText("Recover CSV download…")
@@ -1242,7 +1447,9 @@ class ShippingPage(QWidget):
         if last_export:
             self.export_message.setText(
                 (
-                    "CSV available from the shared database. Use Download CSV again to save a copy on this computer."
+                    "Use Download CSV again to save a copy of a shared export on this computer."
+                    if self.shared and self._shared_exports()
+                    else "This export remains on the computer that created it."
                     if self.shared
                     else f"CSV ready: {last_export.exported_file}"
                 )
@@ -1297,21 +1504,30 @@ class ShippingPage(QWidget):
                 self._error(e)
             return False
         if self.shared:
-            self.batch = saved
-            self._shared_base = network.batch_data(saved)
-            for row in range(len(saved.buyers)):
-                self._buyer_row(row)
-            self._update_summary()
+            self._adopt_shared_batch(saved)
         self.dirty = False
         self.notice.setText(
             "Synced with host." if self.shared else "All changes saved."
         )
         return True
 
-    def export_report(self):
+    def export_selected(self):
+        if not self.batch or not self.flush():
+            return
+        pending = self._pending_export_path()
+        if pending and pending.exists():
+            self._error(
+                "Recover the pending CSV download before starting another export."
+            )
+            return
+        dialog = ShippingExportDialog(self.batch, self)
+        if dialog.exec():
+            self.export_report(buyer_ids=dialog.buyer_ids())
+
+    def export_report(self, *, buyer_ids=None):
         if not self.flush() or not self.batch:
             return
-        ready = len(self._ready())
+        ready = len(shipping.ready_packages(self.batch, buyer_ids=buyer_ids))
         pending = self._pending_export_path()
         if not ready and not (pending and pending.exists()):
             return
@@ -1329,9 +1545,10 @@ class ShippingPage(QWidget):
         try:
             batch = self._io(
                 "Exporting packages…",
-                lambda: self._export_batch(output, True),
+                lambda: self._export_batch(output, True, buyer_ids),
             )
         except (OSError, shipping.ShippingError) as e:
+            self._update_summary()
             self._error(e)
             return
         self.batch = batch
@@ -1375,18 +1592,24 @@ class ShippingPage(QWidget):
         shipping.save_batch(path, batch)
         return batch
 
-    def _export_batch(self, output, measurements):
+    def _export_batch(self, output, measurements, buyer_ids=None):
         if not self.shared:
             return shipping.export_batch(
-                self.batch, self.path, output, include_measurements=measurements
+                self.batch,
+                self.path,
+                output,
+                include_measurements=measurements,
+                buyer_ids=buyer_ids,
             )
+        pending_path = self._pending_export_path()
+        if pending_path is None:
+            raise network.NetworkError("The host is unavailable; check Settings.")
         if output.exists():
             raise shipping.ShippingError(
                 "Choose a new CSV filename so previous exports are preserved."
             )
         # Keep the request identity on disk before sending. A lost response or
         # failed local download can be retried, even after restarting the app.
-        pending_path = self._pending_export_path()
         if pending_path.exists():
             pending = json.loads(pending_path.read_bytes())
         else:
@@ -1394,14 +1617,40 @@ class ShippingPage(QWidget):
                 "id": uuid4().hex,
                 "expected": network.batch_data(self.batch),
                 "measurements": measurements,
+                "buyer_ids": buyer_ids,
             }
             storage.atomic_write(pending_path, json.dumps(pending).encode())
+        # A separate operation prevents older hosts from ignoring the selection
+        # and exporting every ready customer instead.
+        operation = (
+            "export_selected_shipping"
+            if pending.get("buyer_ids") is not None
+            else "export_shipping"
+        )
         try:
-            result = self.client.request("export_shipping", key=self.path, **pending)
+            result = self.client.request(operation, key=self.path, **pending)
         except network.Conflict:
             pending_path.unlink(missing_ok=True)
             raise
-        raw = base64.b64decode(result["csv"], validate=True)
+        except network.NetworkError as e:
+            if (
+                operation == "export_selected_shipping"
+                and str(e) == "Unknown sharing operation"
+            ):
+                # Older hosts reject the RPC before performing any work. Only
+                # discard this definite rejection, not an ambiguous lost reply.
+                pending_path.unlink(missing_ok=True)
+                raise shipping.ShippingError(
+                    "The host does not support selected exports. Update Simple Auction on the host to export selected customers. No CSV was created."
+                ) from e
+            raise
+        try:
+            raw = base64.b64decode(result["csv"], validate=True)
+            batch = network.as_batch(result["batch"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise shipping.ShippingError(
+                "The host sent an invalid export response. Use Recover CSV download to retry."
+            ) from e
         try:
             storage.atomic_write(output, raw)
         except OSError as e:
@@ -1409,7 +1658,7 @@ class ShippingPage(QWidget):
                 f"The host saved this export, but this computer could not save the CSV: {e}. Reconnect and use Download CSV again to recover it."
             ) from e
         pending_path.unlink(missing_ok=True)
-        return network.as_batch(result["batch"])
+        return batch
 
     def download_export(self, reference):
         if not reference.startswith("shared:"):
@@ -1437,16 +1686,15 @@ class ShippingPage(QWidget):
                 ),
             )
             storage.atomic_write(output, base64.b64decode(raw, validate=True))
-            pending = (
-                self.folder
-                / "shared-export-pending"
-                / self.client.identity
-                / (self.path + ".json")
-            )
-            if pending.exists() and json.loads(pending.read_bytes())[
-                "id"
-            ] == reference.removeprefix("shared:"):
+            pending = self._pending_export_path()
+            if (
+                pending
+                and pending.exists()
+                and json.loads(pending.read_bytes())["id"]
+                == reference.removeprefix("shared:")
+            ):
                 pending.unlink()
+                self._update_summary()
             self.notice.setText(f"CSV saved to {output}.")
         except (OSError, ValueError, shipping.ShippingError) as e:
             self._error(e)
@@ -1463,22 +1711,18 @@ class ShippingPage(QWidget):
                     self.batches.addItem(auction, key)
                 self.batches.setCurrentIndex(max(0, self.batches.findData(selected)))
             if batch_data and batch_data != self._shared_base:
-                buyer = self._buyer().id if self._buyer() else None
-                package = self._package().id if self._package() else None
-                self.batch = network.as_batch(batch_data)
-                self._shared_base = deepcopy(batch_data)
-                self._fill_buyers()
-                for row, item in enumerate(self.batch.buyers):
-                    if item.id == buyer:
-                        self.buyers.setCurrentCell(row, 0)
-                        self._package_index = next(
-                            (i for i, p in enumerate(item.packages) if p.id == package),
-                            0,
-                        )
-                        self._fill_editor()
-                        break
+                self._adopt_shared_batch(network.as_batch(batch_data))
                 self.notice.setText("Synced with host.")
             self._update_summary()
+
+    def _adopt_shared_batch(self, batch):
+        self._shared_base = network.batch_data(batch)
+        if batch != self.batch:
+            buyer, package = self._buyer(), self._package()
+            self.batch = batch
+            self._fill_buyers(
+                buyer.id if buyer else None, package.id if package else None
+            )
 
     def _pending_export_path(self):
         if self.shared and self.client and self.path:

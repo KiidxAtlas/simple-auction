@@ -74,12 +74,23 @@ def _excluded(path: Path) -> bool:
     )
 
 
-def _files(root: Path, other: Path, excluded: set[Path]):
-    if not root.exists():
-        return
-    if root.is_symlink() or not root.is_dir():
+def _require_folder(root: Path) -> None:
+    try:
+        mode = root.lstat().st_mode
+    except OSError as e:
+        raise BackupError(f"Configured data folder is unavailable: {root}: {e}") from e
+    if not stat.S_ISDIR(mode):
         raise BackupError(f"Data folder must be a real directory: {root}")
-    for folder, dirs, files in os.walk(root, followlinks=False):
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise BackupError(f"Cannot read backup folder: {error}") from error
+
+
+def _files(root: Path, other: Path | None, excluded: set[Path]):
+    for folder, dirs, files in os.walk(
+        root, followlinks=False, onerror=_raise_walk_error
+    ):
         folder = Path(folder)
         kept = []
         for name in sorted(dirs):
@@ -142,6 +153,19 @@ def create_backup(
     if base.is_symlink() or photos.is_symlink():
         raise BackupError("Configured folders cannot be symbolic links.")
     base, photos = base.resolve(), photos.resolve()
+    _require_folder(base)
+    _require_folder(photos)
+    photos_subfolder = (
+        photos.relative_to(base)
+        if photos != base and photos.is_relative_to(base)
+        else None
+    )
+    if photos_subfolder is not None and any(
+        _excluded(Path(p)) for p in photos_subfolder.parts
+    ):
+        raise BackupError(
+            f"The configured Photos folder is in an excluded backup location: {photos}"
+        )
     db_path = base / "data" / "shared.sqlite3"
     if database is not None and Path(database.path).resolve() != db_path:
         raise BackupError("The supplied database does not belong to these settings.")
@@ -169,17 +193,13 @@ def create_backup(
                 Path(str(db_path) + "-journal"),
             }
             for label, root, other in (
-                ("base", base, photos),
+                ("base", base, None),
                 ("photos", photos, base),
             ):
-                # Equal roots need only one copy; restore points photos at base.
-                if label == "photos" and photos == base:
+                # Equal or nested roots need one traversal, preserving all base paths.
+                if label == "photos" and photos.is_relative_to(base):
                     continue
-                for path in _files(
-                    root,
-                    other if other != root else Path("/___unused___"),
-                    excluded,
-                ):
+                for path in _files(root, other, excluded):
                     if path in db_related:
                         continue
                     name = f"{label}/{path.relative_to(root).as_posix()}"
@@ -233,6 +253,8 @@ def create_backup(
                 "photos_in_base": photos == base,
                 "files": entries,
             }
+            if photos_subfolder is not None:
+                manifest["photos_subfolder"] = photos_subfolder.as_posix()
             manifest_raw = json.dumps(manifest).encode("utf-8")
             if len(manifest_raw) > MAX_MANIFEST_BYTES:
                 raise BackupError("Backup manifest exceeds the size limit.")
@@ -268,6 +290,15 @@ def create_backup(
     return BackupResult(destination, created, len(entries), warning)
 
 
+def _safe_relative_path(name: str) -> bool:
+    return (
+        bool(name)
+        and not any(c in name for c in ("\\", ":", "\x00"))
+        and not PurePosixPath(name).is_absolute()
+        and not any(p in {".", "..", ""} for p in name.split("/"))
+    )
+
+
 def _validate_archive(archive: zipfile.ZipFile) -> dict:
     infos = archive.infolist()
     if len(infos) > MAX_FILES + 1:
@@ -277,15 +308,9 @@ def _validate_archive(archive: zipfile.ZipFile) -> dict:
     total = 0
     for info in infos:
         name = info.filename
-        path = PurePosixPath(name)
         mode = info.external_attr >> 16
         if (
-            not name
-            or "\\" in name
-            or ":" in name
-            or "\x00" in name
-            or path.is_absolute()
-            or any(p in {".", "..", ""} for p in name.split("/"))
+            not _safe_relative_path(name)
             or name in names
             or info.is_dir()
             or (stat.S_IFMT(mode) not in {0, stat.S_IFREG})
@@ -318,6 +343,15 @@ def _validate_archive(archive: zipfile.ZipFile) -> dict:
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != names - {"manifest.json"}:
         raise BackupError("Backup contents do not match the manifest.")
+    if "photos_subfolder" in manifest:
+        nested = manifest["photos_subfolder"]
+        if (
+            not isinstance(nested, str)
+            or not _safe_relative_path(nested)
+            or manifest["photos_in_base"]
+            or any(name.startswith("photos/") for name in files)
+        ):
+            raise BackupError("Invalid nested Photos folder in backup.")
     for name, record in files.items():
         if name != "settings.json" and not name.startswith(("base/", "photos/")):
             raise BackupError("Unexpected backup content.")
@@ -354,15 +388,18 @@ def restore_backup(source: Path, destination: Path) -> RestoreResult:
                     raise BackupError(f"Backup checksum mismatch: {name}")
         config, _ = Config._from_bytes((scratch / "settings.json").read_bytes())
         config.base_dir = destination / "base"
-        config.photos_dir = (
-            config.base_dir if manifest["photos_in_base"] else destination / "photos"
-        )
+        if manifest["photos_in_base"]:
+            photos_root = Path("base")
+        elif "photos_subfolder" in manifest:
+            photos_root = Path("base") / manifest["photos_subfolder"]
+        else:
+            photos_root = Path("photos")
+        config.photos_dir = destination / photos_root
         config.sharing = (
             Sharing()
         )  # Never reconnect a restored copy to the original host.
         (scratch / "base").mkdir(exist_ok=True)
-        if not manifest["photos_in_base"]:
-            (scratch / "photos").mkdir(exist_ok=True)
+        (scratch / photos_root).mkdir(parents=True, exist_ok=True)
         config.save(scratch / "config.json")
         if destination.exists():
             destination.rmdir()  # Fails safely if it is no longer empty.

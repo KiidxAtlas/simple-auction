@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -46,6 +47,7 @@ from simple_auction.ui import strings, theme
 from simple_auction.ui.field_order import FieldOrderList
 from simple_auction.ui.list_editor import Field, ListEditor
 from simple_auction.ui.network_settings import NetworkSettings
+from simple_auction.ui.shipping_settings import ShippingSettings
 
 SECTION_AUCTION = "Auction setup"
 SECTION_CONDITIONS = "Conditions"
@@ -54,6 +56,7 @@ SECTION_APPEARANCE = "Appearance"
 SECTION_SHARING = "Sharing"
 SECTION_FOLDERS = "Folders"
 SECTION_RESEARCH = "Research"
+SECTION_SHIPPING = "Shipping"
 # (title, nav icon, one-line description shown under the page title)
 SECTIONS = [
     (SECTION_AUCTION, "book", strings.SETTINGS_AUCTION_ABOUT),
@@ -63,6 +66,11 @@ SECTIONS = [
     (SECTION_SHARING, "wifi", strings.SETTINGS_SHARING_ABOUT),
     (SECTION_FOLDERS, "folder", strings.SETTINGS_FOLDERS_ABOUT),
     (SECTION_RESEARCH, "sparkle", strings.SETTINGS_RESEARCH_ABOUT),
+    (
+        SECTION_SHIPPING,
+        "list",
+        "Set postage price ranges and customer shipping markups.",
+    ),
 ]
 
 # Theme choices: (label, Config.dark_mode value)
@@ -84,6 +92,7 @@ class SettingsDialog(QDialog):
         self._history_access = config.history_access
 
         self.network = NetworkSettings(config.sharing, self)
+        self.shipping_pricing = ShippingSettings(config.shipping_markup_rules)
         self.nav = QListWidget()
         self.nav.setObjectName("settingsNav")
         self.nav.setFixedWidth(190)
@@ -98,9 +107,10 @@ class SettingsDialog(QDialog):
             SECTION_SHARING: lambda: self.network,
             SECTION_FOLDERS: lambda: self._folders_page(config),
             SECTION_RESEARCH: self._research_page,
+            SECTION_SHIPPING: lambda: self.shipping_pricing,
         }
         # Pages whose lists grow into spare height; others keep to the top.
-        fills = {SECTION_AUCTION, SECTION_CONDITIONS}
+        fills = {SECTION_AUCTION, SECTION_CONDITIONS, SECTION_SHIPPING}
         for title, icon, about in SECTIONS:
             item = QListWidgetItem(theme.icon(icon), title)
             item.setSizeHint(QSize(0, 36))
@@ -631,10 +641,19 @@ class SettingsDialog(QDialog):
     # -- results ------------------------------------------------------------
 
     def accept(self):
+        try:
+            self.shipping_markup_rules()
+        except ValueError as error:
+            self.show_section(SECTION_SHIPPING)
+            QMessageBox.warning(self, "Shipping rules", str(error))
+            return
         if self.network.validate():
             super().accept()
         else:
             self.show_section(SECTION_SHARING)
+
+    def shipping_markup_rules(self):
+        return self.shipping_pricing.value()
 
     def sharing(self):
         return self.network.value()

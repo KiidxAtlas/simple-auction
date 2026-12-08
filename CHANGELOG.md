@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-08
+
+### Added
+
+- Export ready packages for selected shipping customers or download a previous
+  shared CSV without creating shipments again.
+- Preview per-box shipping prices and configurable markups, with optional FedEx
+  estimates for eligible ordinary merchandise when configured.
+
+### Fixed
+
+- Sync photos added offline even if another computer edited unrelated lot fields.
+  Overlapping edits are still kept for manual recovery rather than overwritten.
+- Preserve existing lot photos during text-only saves and include newly received
+  phone photos even if they arrived just before the desktop accepted the batch.
+- Keep the shared catalogue and recovery available when the regular Photos
+  folder cannot be written; retain acknowledged photos for offline use and
+  resume interrupted local auction copies.
+- Protect managed auction workbooks from catalogue export, restore deleted
+  auctions without disturbing unrelated files, and detect incomplete photo
+  backups before reporting success.
+- Preserve concurrent shipping address corrections, clear stale postage quotes,
+  and let normal shipping exports continue after an older host rejects a
+  selected-customer export.
+- Keep research auto-fill review responsive when it arrives during a save,
+  and do not replace a valid year with an invalid suggestion.
+- Stop reconnecting after sharing is disabled or the saved host address is cleared
+  in Settings, without deleting local data.
+- Accept Proxibid winning-bidder reports with comma, semicolon, or tab delimiters
+  and a summary before the header.
 
 ## 0.1.23 — 2026-11-04
 
