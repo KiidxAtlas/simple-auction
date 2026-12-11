@@ -36,6 +36,13 @@ class BackupDialog(QDialog):
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
+        if not self.remote_client:
+            auto = QLabel(
+                "The app makes a daily backup while open. Automatic copies are kept in:\n"
+                f"{backup.automatic_folder(config, backup.AUTO_ROOT)}"
+            )
+            auto.setWordWrap(True)
+            layout.addWidget(auto)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setAccessibleName("Backup status")
@@ -114,8 +121,12 @@ class BackupDialog(QDialog):
         )
 
     def _restore(self):
+        folder = backup.automatic_folder(self.config, backup.AUTO_ROOT)
         name, _ = QFileDialog.getOpenFileName(
-            self, "Open full backup", "", "ZIP archive (*.zip)"
+            self,
+            "Open full backup",
+            str(folder) if folder.is_dir() else "",
+            "ZIP archive (*.zip)",
         )
         if not name:
             return

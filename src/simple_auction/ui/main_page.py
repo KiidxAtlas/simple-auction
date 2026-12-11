@@ -37,7 +37,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from simple_auction.constants import APP_NAME, AUTOSAVE_MS, AUTOSAVE_RETRY_MS
+from simple_auction.constants import (
+    APP_NAME,
+    AUTOSAVE_MS,
+    AUTOSAVE_RETRY_MS,
+    PHOTO_FOLDER_NAME,
+)
 from simple_auction.models import Lot
 from simple_auction.services import (
     api_key,
@@ -53,16 +58,23 @@ from simple_auction.services import (
     network,
     numbering,
     output,
+    photo_state,
+    recovery,
     research,
     source_update,
     storage,
 )
 from simple_auction.services.config import Config
 from simple_auction.services.excel import ExcelLockedError
-from simple_auction.services.image import archive_removed, lot_photo_files
+from simple_auction.services.image import (
+    archive_removed,
+    is_numbered_photo,
+    lot_photo_files,
+)
 from simple_auction.services.updates import is_frozen
 from simple_auction.ui import strings, theme
 from simple_auction.ui.background import PhotoFixThread, run_io
+from simple_auction.ui.command_palette import Command, CommandPalette
 from simple_auction.ui.components.lot_findings import FindingRow
 from simple_auction.ui.components.lot_form import LotForm
 from simple_auction.ui.components.lot_sidebar import LotSidebar, Selection
@@ -84,6 +96,29 @@ from simple_auction.ui.update_dialog import (
 log = logging.getLogger(__name__)
 
 STARTUP_UPDATE_DELAY_MS = 1500
+BACKUP_REMIND_DAYS = 7
+
+
+def backup_reminder(status: dict | None, now: datetime) -> tuple[str, str]:
+    """(chip text, tooltip) for the app bar; no text when a backup is recent."""
+    if not status:
+        return strings.BACKUP_NONE, strings.BACKUP_NONE_TIP
+    when = str(status.get("created_at", ""))
+    path = str(status.get("path", ""))
+    try:
+        created = datetime.fromisoformat(when)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        days = (now - created).days
+        when = created.astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        days = 0
+    if days >= BACKUP_REMIND_DAYS:
+        return (
+            strings.BACKUP_OLD.format(days=days),
+            strings.BACKUP_OLD_TIP.format(when=when, path=path),
+        )
+    return "", strings.BACKUP_RECENT_TIP.format(when=when, path=path)
 
 
 class MainPage(QMainWindow):
@@ -93,6 +128,7 @@ class MainPage(QMainWindow):
         self.client = None
         self.host = None
         self._shared_base = None
+        self._local_photo_state: photo_state.PhotoState | None = None
         self._shared_snapshot = None
         self._poll_worker = None
         self._sharing_signature = None
@@ -114,6 +150,8 @@ class MainPage(QMainWindow):
 
         self.sidebar = LotSidebar()
         self.form = LotForm()
+        self.form.reload_photos.clicked.connect(self._reload_local_photos)
+        self.form.restore_photos.clicked.connect(self._restore_missing_photos)
         self.form.set_serial_links(config.serial_links)
         self.form.set_conditions(config.conditions)
         self.form.set_custom_fields(config.custom_fields)
@@ -193,6 +231,9 @@ class MainPage(QMainWindow):
         self.form.duplicate_requested.connect(self.duplicate_current)
         go_to = QShortcut(QKeySequence("Ctrl+G"), self)
         go_to.activated.connect(self.sidebar.focus_search)
+        palette = QShortcut(QKeySequence("Ctrl+K"), self)
+        palette.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        palette.activated.connect(self.open_command_palette)
         self.form.changed.connect(self._review_current)
 
         # The installed (Windows) app updates from release installers; a copy
@@ -234,9 +275,16 @@ class MainPage(QMainWindow):
         self._day_timer.setInterval(60_000)
         self._day_timer.timeout.connect(self._update_counts)
         self._day_timer.start()
+        self._automatic_backup_error = ""
+        self._backup_timer = QTimer(self)
+        self._backup_timer.setInterval(15 * 60_000)
+        self._backup_timer.timeout.connect(self._run_automatic_backup)
+        self._backup_timer.start()
+        QTimer.singleShot(30_000, self, self._run_automatic_backup)
 
     def _build_header(self) -> QWidget:
-        """App name and Catalogue/Shipping switch; status and Settings at right."""
+        """One app bar: name and workspace switch at left; connection, backup
+        reminder, Tools and Settings at the right edge (wrapping when narrow)."""
         header = QWidget()
         header.setObjectName("workspaceHeader")
         layout = FlowLayout(header, spacing=10)
@@ -281,6 +329,7 @@ class MainPage(QMainWindow):
         self.update_button.clicked.connect(self.check_for_updates)
         self.update_button.hide()
         layout.addWidget(self.update_button)
+        layout.addStretch()
         self.started_chip = QLabel()
         self.started_chip.setObjectName("chip")
         self.started_chip.setToolTip(
@@ -298,6 +347,12 @@ class MainPage(QMainWindow):
         theme.set_icon(self.reload_shared_button, "refresh")
         self.reload_shared_button.clicked.connect(self.reload_shared)
         layout.addWidget(self.reload_shared_button)
+        # Shown only when no recent full backup exists on this computer.
+        self.backup_status = QPushButton()
+        self.backup_status.setObjectName("warningChip")
+        theme.set_icon(self.backup_status, "alert", "warning")
+        self.backup_status.clicked.connect(self.backup_restore)
+        layout.addWidget(self.backup_status)
         self.spellcheck_button = QPushButton("Spell check…")
         self.spellcheck_button.clicked.connect(self.spellcheck_auction)
         self.ai_check_button = QPushButton("AI check…")
@@ -306,7 +361,12 @@ class MainPage(QMainWindow):
         )
         self.ai_check_button.clicked.connect(lambda: self.check_auction())
         tools = QPushButton("Tools")
+        theme.set_icon(tools, "list")
         tools_menu = QMenu(tools)
+        tools_menu.addAction(
+            f"{strings.COMMAND_PALETTE}\tCtrl+K", self.open_command_palette
+        )
+        tools_menu.addSeparator()
         tools_menu.addAction("Back up / restore…", self.backup_restore)
         tools_menu.addAction("Recover deleted items…", self.recover_deleted)
         tools_menu.addAction("Consignor review sheets…", self.review_sheets)
@@ -319,74 +379,103 @@ class MainPage(QMainWindow):
         return header
 
     def _build_auction_toolbar(self) -> QWidget:
-        """Auction-wide commands stay separate from app and individual lot actions."""
+        """One compact row of auction-wide commands, kept apart from app and
+        individual lot actions; today's activity sits at its right."""
         self.auction_toolbar = QWidget()
-        self.auction_toolbar.setObjectName("workspaceHeader")
-        layout = QVBoxLayout(self.auction_toolbar)
-        layout.setContentsMargins(14, 8, 14, 8)
-        layout.setSpacing(6)
+        self.auction_toolbar.setObjectName("auctionBar")
+        actions = FlowLayout(self.auction_toolbar, spacing=6)
+        actions.setContentsMargins(14, 6, 14, 6)
         self.auction_summary = QLabel("Select a lot to work on an auction")
-        self.auction_summary.setWordWrap(True)
-        layout.addWidget(self.auction_summary)
-        actions = FlowLayout(spacing=8)
+        self.auction_summary.setObjectName("auctionSummary")
+        actions.addWidget(self.auction_summary)
         self.auction_import = QPushButton("Import lots…")
+        theme.set_icon(self.auction_import, "import")
         self.auction_import.clicked.connect(self.import_auctions)
-        self.spellcheck_button.setObjectName("primary")
         self.spellcheck_button.setToolTip(
             "Check every lot in this auction; review and save one correction at a time."
         )
+        theme.set_icon(self.spellcheck_button, "type")
+        theme.set_icon(self.ai_check_button, "sparkle")
         self.auction_export = QPushButton("Export auction…")
+        self.auction_export.setToolTip(strings.EXPORT_TIP)
+        theme.set_icon(self.auction_export, "export")
         self.auction_export.clicked.connect(self.export_current)
-        self.catalogue_recovery = QPushButton("Recover deleted items…")
-        self.catalogue_recovery.clicked.connect(self.recover_deleted)
-        self.backup_button = QPushButton("Back up now…")
-        self.backup_button.clicked.connect(self.backup_restore)
         for button in (
-            self.auction_import,
             self.auction_export,
             self.spellcheck_button,
             self.ai_check_button,
-            self.catalogue_recovery,
-            self.backup_button,
+            self.auction_import,
         ):
+            button.setObjectName("toolbarButton")
             actions.addWidget(button)
-        layout.addLayout(actions)
-        # Activity counts are secondary; keep the global app bar small.
-        activity = FlowLayout(spacing=8)
+        actions.addStretch()
+        # Activity counts are secondary: small chips at the far right.
         for chip in (self.started_chip, self.info_chip):
-            activity.addWidget(chip)
-        self.backup_status = QLabel()
-        self.backup_status.setObjectName("fieldHint")
-        self.backup_status.setWordWrap(False)
-        activity.addWidget(self.backup_status)
-        layout.addLayout(activity)
+            actions.addWidget(chip)
         self._refresh_backup_status()
         self._update_auction_toolbar()
         return self.auction_toolbar
 
     def _refresh_backup_status(self) -> None:
+        """A backup reminder in the app bar only when one is due."""
         from simple_auction.services import backup
 
         value = backup.last_backup_status()
-        self.backup_status.setText(
-            f"Last full backup on this computer: {value.get('created_at', 'unknown time')}"
-            if value
-            else "No full backup recorded on this computer"
-        )
-        self.backup_status.setToolTip(
-            str(value.get("path", ""))
-            if value
-            else "Create a full backup on a separate disk; exports are not backups."
-        )
+        text, tip = backup_reminder(value, datetime.now(UTC))
+        if error := getattr(self, "_automatic_backup_error", ""):
+            text, tip = "Automatic backup needs attention", error
+        self.backup_status.setText(text)
+        self.backup_status.setToolTip(tip)
+        self.backup_status.setVisible(bool(text) and self.config.sharing.mode != "join")
+
+    def _backup_database(self):
+        if self.host:
+            return self.host.db
+        return self.client.db if isinstance(self.client, network.LocalClient) else None
+
+    def _run_automatic_backup(self) -> None:
+        from simple_auction.services import backup
+
+        if (
+            not self.isVisible()
+            or self._io_busy
+            or self.shipping.busy
+            or QApplication.activeModalWidget() is not None
+            or not self.config.base_dir.is_dir()
+        ):
+            return
+        now = datetime.now(UTC)
+        try:
+            if not backup.automatic_due(self.config, now, backup.AUTO_ROOT):
+                return
+            if not self.flush() or not self.shipping.flush():
+                return
+            database = self._backup_database()
+            result = self._io(
+                "Creating automatic backup…",
+                lambda: backup.create_automatic_backup(
+                    self.config, database=database, now=now
+                ),
+            )
+            self._automatic_backup_error = result.status_warning if result else ""
+        except Exception as e:
+            log.exception("Automatic backup could not finish")
+            self._automatic_backup_error = f"Automatic backup could not finish: {e}"
+        self._refresh_backup_status()
 
     def _update_auction_toolbar(self) -> None:
         active = self.auction_no is not None
-        for button in (
+        # With nothing open the row holds only the activity chips: the empty
+        # page and the sidebar already offer New auction and Import.
+        for widget in (
             self.auction_export,
             self.spellcheck_button,
             self.ai_check_button,
+            self.auction_import,
+            self.auction_summary,
         ):
-            button.setEnabled(active)
+            widget.setEnabled(active)
+            widget.setVisible(active)
         if not active:
             self.auction_summary.setText("Select a lot to work on an auction")
             return
@@ -633,11 +722,85 @@ class MainPage(QMainWindow):
                     "Loading shared photos…", lambda: self._client().materialize(record)
                 )
                 self._shared_base = record
+        else:
+            state = self._read_local_photos(auction_no, lot.lot_number, learn=True)
+            lot.photos = list(state.files)
         self.auction_no, self.lot_no = auction_no, lot.lot_number
+        self.form.set_photo_warning("")
         self.form.load(lot, auction_no)
+        if not self.shared:
+            self._set_local_photo_state(state)
         self._review_current()
         self._show_saved_state()
         self._update_navigation()
+
+    def _read_local_photos(self, auction: int, number: int, *, learn: bool = False):
+        return photo_state.load(
+            self._details(auction), self._images_dir(auction), number, learn=learn
+        )
+
+    def _set_local_photo_state(self, state: photo_state.PhotoState) -> None:
+        self._local_photo_state = state
+        self.form.set_photo_warning(
+            state.warning(self.config.photos_dir),
+            can_restore=bool(state.missing),
+            can_reload=not state.available,
+        )
+
+    def _restore_missing_photos(self) -> None:
+        auction, number = self.auction_no, self.lot_no
+        if self.shared or auction is None or number is None or self._io_busy:
+            return
+        if self.form.photos_changed():
+            self.form.set_photo_warning(
+                "Reload saved photos before restoring. Your text edits will be kept.",
+                can_reload=True,
+            )
+            return
+        try:
+            state = self._io(
+                "Restoring missing photos…",
+                lambda: recovery.restore_missing_photos(self.config, auction, number),
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Could not restore photos", str(error))
+            return
+        photos = list(state.files)
+        self.form.set_photos(photos)
+        self.form.mark_photos_saved(photos)
+        self._set_local_photo_state(state)
+        if state.missing:
+            QMessageBox.warning(
+                self,
+                "Photos still missing",
+                f"No usable saved copy found for: {', '.join(state.missing)}. Check the original Photos folder or an older backup.",
+            )
+
+    def _reload_local_photos(self) -> None:
+        if self.shared or self.auction_no is None or self.lot_no is None:
+            return
+        if (
+            self.form.photos_changed()
+            and QMessageBox.question(
+                self,
+                "Reload saved photos?",
+                "Discard the pending photo changes and reload from disk? Text edits will be kept.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        try:
+            state = self._read_local_photos(self.auction_no, self.lot_no)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Could not reload photos", str(error))
+            return
+        photos = list(state.files)
+        self.form.set_photos(photos)
+        self.form.mark_photos_saved(photos)
+        self._set_local_photo_state(state)
+        self.flush()
 
     def _update_navigation(self) -> None:
         if self.auction_no is None or self.lot_no is None:
@@ -662,6 +825,8 @@ class MainPage(QMainWindow):
         self._autosave.stop()
         self.auction_no = self.lot_no = None
         self._shared_base = None
+        self._local_photo_state = None
+        self.form.set_photo_warning("")
         self.form.clear()
         self.research.reset(None)
         self._save_error = None
@@ -674,6 +839,75 @@ class MainPage(QMainWindow):
     def _new_lot_in_current_auction(self) -> None:
         if self.auction_no is not None:
             self.create_lot(self.auction_no)
+
+    def _commands(self) -> list[Command]:
+        """What the command palette offers right now, then every lot."""
+        catalogue_open = self.pages.currentWidget() is self.splitter
+        lot_open = catalogue_open and self.form.current_lot() is not None
+        auction = self.auction_no is not None
+        rows: list[tuple[bool, str, object, str]] = [
+            (True, strings.CREATE_NEW, self.create_auction, ""),
+            (auction, strings.NEW_LOT, self._new_lot_in_current_auction, "Ctrl+N"),
+            (lot_open, strings.DUPLICATE_LOT, self.duplicate_current, "Ctrl+D"),
+            (
+                lot_open,
+                strings.RESEARCH,
+                lambda: self.form.research_btn.setChecked(True),
+                "",
+            ),
+            (lot_open, "Version history…", self.open_version_history, ""),
+            (lot_open, "Phone photo intake…", self.phone_intake, ""),
+            (auction, "Export auction…", self.export_current, ""),
+            (auction, "Spell check auction…", self.spellcheck_auction, ""),
+            (auction, "AI check auction…", lambda: self.check_auction(), ""),
+            (True, "Import lots…", self.import_auctions, ""),
+            (True, f"Go to {strings.CATALOGUE_NAV}", lambda: self.show_workspace(), ""),
+            (
+                True,
+                f"Go to {strings.SHIPPING_NAV}",
+                lambda: self.show_workspace(shipping=True),
+                "",
+            ),
+            (
+                self.config.history_access,
+                f"Go to {strings.OUTPUT_NAV}",
+                lambda: self.show_workspace(output=True),
+                "",
+            ),
+            (True, strings.SETTINGS_BTN + "…", self.open_settings, ""),
+            (True, "Back up / restore…", self.backup_restore, ""),
+            (True, "Recover deleted items…", self.recover_deleted, ""),
+            (True, "Consignor review sheets…", self.review_sheets, ""),
+            (True, strings.SHORTCUTS_MENU, self.form._show_shortcuts, ""),
+        ]
+        commands = [
+            Command(label, run, hint) for shown, label, run, hint in rows if shown
+        ]
+        for auction_no, lots in sorted(self.sidebar._auctions.items()):
+            for lot in lots:
+                commands.append(
+                    Command(
+                        f"{lot.lot_number}  {lot.title or strings.UNTITLED}",
+                        partial(self._go_to_lot, auction_no, lot.lot_number),
+                        strings.AUCTION_ROW.format(n=auction_no),
+                        "Lots",
+                    )
+                )
+        return commands
+
+    def _go_to_lot(self, auction_no: int, lot_number: int) -> None:
+        self.show_workspace()
+        if self.pages.currentWidget() is not self.splitter:
+            return
+        self.open_lot(auction_no, lot_number)
+        if (self.auction_no, self.lot_no) == (auction_no, lot_number):
+            self.sidebar.select(auction_no, lot_number)
+
+    def open_command_palette(self) -> None:
+        dialog = CommandPalette(self._commands(), self)
+        if dialog.exec() and dialog.chosen is not None:
+            dialog.chosen.run()
+        dialog.deleteLater()
 
     # -- autosave -----------------------------------------------------------
 
@@ -706,7 +940,12 @@ class MainPage(QMainWindow):
                     self._save_shared_lot(auction_no, lot)
                     if self.shared
                     else catalogue.save(
-                        path, details, images, lot, photos_changed=photos_changed
+                        path,
+                        details,
+                        images,
+                        lot,
+                        photos_changed=photos_changed,
+                        expected_photos=self._local_photo_state,
                     )
                 ),
             )
@@ -721,6 +960,8 @@ class MainPage(QMainWindow):
             return False
         except Exception as e:
             self._save_error = e
+            if isinstance(e, photo_state.PhotoConflict):
+                self.form.set_photo_warning(str(e), can_reload=True)
             log.exception("Saving lot %s failed", lot.lot_number)
             summary = str(e).splitlines()[0] if str(e) else type(e).__name__
             if len(summary) > 48:
@@ -740,6 +981,22 @@ class MainPage(QMainWindow):
         if photos != lot.photos and self.form.collect().photos == shown.photos:
             self.form.set_photos(photos)
         self.form.mark_photos_saved(photos)
+        if not self.shared:
+            try:
+                state = self._read_local_photos(auction_no, lot.lot_number)
+            except (OSError, ValueError) as error:
+                self.form.set_photo_warning(str(error), can_reload=True)
+            else:
+                if photos_changed or state == self._local_photo_state:
+                    self._set_local_photo_state(state)
+                else:
+                    warning = state.warning(self.config.photos_dir)
+                    self.form.set_photo_warning(
+                        warning
+                        or "Photos changed on disk. Reload saved photos before editing them again.",
+                        can_reload=True,
+                        can_restore=bool(state.missing),
+                    )
         if unchanged:
             self.form.mark_saved()
             self._show_saved_state()
@@ -968,8 +1225,14 @@ class MainPage(QMainWindow):
 
     # -- create / open ------------------------------------------------------
 
+    def _prepare_new_lot(self) -> bool:
+        if self.lot_no is not None and not self.form.owner.text().strip():
+            self.form.show_owner_required()
+            return False
+        return self._leave_lot()
+
     def create_auction(self) -> None:
-        if not self._leave_lot():
+        if not self._prepare_new_lot():
             return
         if self.shared:
             try:
@@ -977,7 +1240,7 @@ class MainPage(QMainWindow):
                     "Creating shared auction…",
                     lambda: self._client().new_auction(self.config.step),
                 )
-                self.create_lot(auction_no)
+                self._add_lot(auction_no)
             except (network.NetworkError, ValueError) as e:
                 QMessageBox.warning(self, "Sharing", str(e))
             return
@@ -990,12 +1253,14 @@ class MainPage(QMainWindow):
             # The new file now carries the series forward on its own.
             self.config.start_at = None
             self.config.save()
-        self.create_lot(auction_no)
+        self._add_lot(auction_no)
 
     def create_lot(self, auction_no: int) -> None:
         """Add the next lot to the auction, then select and open it."""
-        if not self._leave_lot():
-            return
+        if self._prepare_new_lot():
+            self._add_lot(auction_no)
+
+    def _add_lot(self, auction_no: int) -> None:
         if self.shared:
             try:
                 data = self._io(
@@ -1031,7 +1296,11 @@ class MainPage(QMainWindow):
             return
         self.refresh()
         self.sidebar.select(auction_no, lot_no)
-        self._show(auction_no, lot)
+        try:
+            self._show(auction_no, lot)
+        except (OSError, ValueError) as error:
+            self._read_error(auction_no, error)
+            return
         self.form.serial.setFocus()
 
     def open_lot(self, auction_no: int, lot_number: int) -> None:
@@ -1050,11 +1319,12 @@ class MainPage(QMainWindow):
             return
         if lot is None:
             return
-        lot.photos = lot_photo_files(lot_number, self._images_dir(auction_no))
         try:
             self._show(auction_no, lot)
         except network.NetworkError as e:
             QMessageBox.warning(self, "Sharing", str(e))
+        except (OSError, ValueError) as error:
+            self._read_error(auction_no, error)
 
     def lookup_serial(self, serial: str) -> None:
         path = lookup.table_path(self.config.data_dir)
@@ -1434,6 +1704,29 @@ class MainPage(QMainWindow):
         dialog = SettingsDialog(self.config, existing, self)
         if dialog.exec():
             chosen_sharing = dialog.sharing()
+            new_photos = dialog.photos_dir()
+            if new_photos.resolve() != self.config.photos_dir.resolve():
+                try:
+                    warning = self._io(
+                        "Checking Photos folder…",
+                        lambda: self._photo_folder_warning(new_photos),
+                    )
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Photos folder not changed", str(error))
+                    return
+                if (
+                    warning
+                    and QMessageBox.question(
+                        self,
+                        "Change Photos folder?",
+                        warning
+                        + "\n\nUse this folder anyway? Existing files will not be deleted.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    != QMessageBox.StandardButton.Yes
+                ):
+                    return
             drafts = self._connection_drafts()
             old_base = self.config.base_dir
             self.config.base_dir = dialog.base_dir()
@@ -1447,7 +1740,6 @@ class MainPage(QMainWindow):
                 self.shipping.reload(self.config.data_dir / "shipping")
             if moved and (error := self.config.load_conditions()):
                 self._conditions_problem(error)
-            new_photos = dialog.photos_dir()
             database = (
                 self.host.db
                 if self.host
@@ -1510,6 +1802,8 @@ class MainPage(QMainWindow):
             if newly_unlocked:
                 self._status(strings.HISTORY_UNLOCKED)
             self._configure_sharing()
+            self._automatic_backup_error = ""
+            self._refresh_backup_status()
             theme.apply(
                 QApplication.instance(),
                 dark_mode=chosen_dark,
@@ -1530,6 +1824,33 @@ class MainPage(QMainWindow):
             self._clear()
             self.refresh()
             self._restore_connection_drafts(drafts)
+
+    def _photo_folder_warning(self, target: Path) -> str:
+        if not target.is_dir():
+            return f"The selected Photos folder does not exist or is unavailable:\n{target}"
+        if self.shared:
+            return ""
+        pattern = PHOTO_FOLDER_NAME.format(auction="*")
+        old = self.config.photos_dir
+        if not old.is_dir():
+            return f"The current Photos folder is unavailable:\n{old}\nStandalone photos are not moved by Settings."
+        for folder in old.glob(pattern):
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if (
+                    is_numbered_photo(path)
+                    and not (target / folder.name / path.name).is_file()
+                ):
+                    return "The selected folder is missing existing auction photos. Standalone photos are not moved by Settings."
+        if not any(
+            is_numbered_photo(path)
+            for folder in target.glob(pattern)
+            if folder.is_dir()
+            for path in folder.iterdir()
+        ):
+            return "No auction photos were found in the selected folder. Standalone photos are not moved by Settings."
+        return ""
 
     @property
     def shared(self):
@@ -2423,7 +2744,10 @@ class MainPage(QMainWindow):
                 auction,
                 committed.lot_number,
             ) and not self.form.is_dirty():
-                self.form.load(committed, auction)
+                if client is None:
+                    self._show(auction, committed)
+                else:
+                    self.form.load(committed, auction)
                 if client is not None:
                     self._shared_base = records[committed.lot_number]
             self._track_progress(auction, committed)
@@ -2613,13 +2937,7 @@ class MainPage(QMainWindow):
 
         if not self._leave_lot() or not self.shipping.flush():
             return
-        database = (
-            self.host.db
-            if self.host
-            else self.client.db
-            if isinstance(self.client, network.LocalClient)
-            else None
-        )
+        database = self._backup_database()
         remote = self.config.sharing.mode == "join"
         dialog = BackupDialog(
             self.config, database=database, remote_client=remote, parent=self
@@ -2685,3 +3003,15 @@ class MainPage(QMainWindow):
             lot_number=self.lot_no,
         )
         dialog.exec()
+        if (
+            dialog.photos_restored
+            and self.auction_no is not None
+            and self.lot_no is not None
+        ):
+            state = self._read_local_photos(self.auction_no, self.lot_no)
+            photos = list(state.files)
+            self.form.set_photos(photos)
+            self.form.mark_photos_saved(photos)
+            self._set_local_photo_state(state)
+            self.refresh()
+            self._review_current()

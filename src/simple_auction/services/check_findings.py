@@ -22,11 +22,10 @@ from simple_auction.services.title_layout import (
     CustomField,
     desc_line_map,
     field_text,
-    has_desc_line,
     is_custom_key,
     labels,
     prefixes,
-    update_desc,
+    update_desc_fields,
     update_title,
 )
 
@@ -223,14 +222,5 @@ def apply_fix(
     old_lines = desc_line_map(lot, desc_fields, label_for)
     new_lines = desc_line_map(new, desc_fields, label_for)
     if new_lines != old_lines:
-        # As the form does: replace only intact generated lines; a line the
-        # user edited stays as written.
-        present = set(desc.splitlines())
-        lines = [
-            line
-            for k, line in new_lines.items()
-            if old_lines.get(k) in present
-            or (k not in old_lines and not has_desc_line(desc, label_for[k]))
-        ]
-        desc = update_desc(desc, [], lines, replace_exact=list(old_lines.values()))
+        desc = update_desc_fields(desc, old_lines, new_lines, label_for)
     return replace(new, title=title, desc=desc, title_fields=list(title_fields))

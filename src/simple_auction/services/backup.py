@@ -18,12 +18,14 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
-from simple_auction.services import storage
+from simple_auction.services import image, lot_details, photo_state, storage
 from simple_auction.services.config import CONFIG_PATH, Config
-from simple_auction.services.network import Sharing
+from simple_auction.services.network import Database, Sharing
 
 STATUS_PATH = CONFIG_PATH.with_name("last-backup.json")
+AUTO_ROOT = CONFIG_PATH.with_name("automatic-backups")
 MAX_FILES = 100_000
 MAX_FILE_BYTES = 8 * 1024**3
 MAX_TOTAL_BYTES = 50 * 1024**3
@@ -51,7 +53,8 @@ class RestoreResult:
     config: Config
 
 
-def last_backup_status(path: Path = STATUS_PATH) -> dict | None:
+def last_backup_status(path: Path | None = None) -> dict | None:
+    path = path if path is not None else STATUS_PATH
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -126,6 +129,65 @@ def _copy_stream(source, target) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def _photos_archive_path(base: Path, photos: Path) -> Path:
+    return (
+        Path("base") / photos.relative_to(base)
+        if photos.is_relative_to(base)
+        else Path("photos")
+    )
+
+
+def _validate_shared_photos(db, entries, photos_archive_path):
+    try:
+        expected = Database.photo_expectations(db)
+    except (sqlite3.Error, ValueError, TypeError, KeyError) as e:
+        raise BackupError(f"Cannot verify shared photo references: {e}") from e
+    for relative_path, digest in expected.items():
+        entry = entries.get((photos_archive_path / relative_path).as_posix())
+        if entry is None or entry["sha256"] != digest:
+            problem = "missing" if entry is None else "corrupt"
+            raise BackupError(
+                f"Shared photo is {problem}: {relative_path.as_posix()}. "
+                "Check the host’s Photos folder before backing up."
+            )
+
+
+def _validate_standalone_photos(archive, entries, config, photos_archive_path, scratch):
+    data_root = Path("base/data")
+    for name in entries:
+        if not name.startswith("base/data/") or not name.endswith(".photos.json"):
+            continue
+        auction = Path(name).name.partition(" ")[0]
+        if not auction.isascii() or not auction.isdecimal():
+            continue
+        auction = int(auction)
+        expected_path = photo_state.manifest_path(
+            lot_details.details_path(data_root, auction)
+        )
+        if name != expected_path.as_posix():
+            continue
+        # Decode the exact metadata we copied, not a second version from disk.
+        staged = scratch / expected_path.name
+        with archive.open(name) as source, staged.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        try:
+            expectations = photo_state.read_expectations(staged)
+        except (OSError, ValueError) as e:
+            raise BackupError(
+                f"Cannot verify photo records for auction {auction}."
+            ) from e
+        finally:
+            staged.unlink()
+        folder = config.auction_photos_dir(auction).name
+        for lot, filenames in expectations.items():
+            for filename in filenames:
+                if (photos_archive_path / folder / filename).as_posix() not in entries:
+                    raise BackupError(
+                        f"Saved photo is missing for auction {auction}, lot {lot}: {filename}. "
+                        "Check the Photos folder before backing up."
+                    )
+
+
 def create_backup(
     config: Config,
     destination: Path,
@@ -155,6 +217,7 @@ def create_backup(
     base, photos = base.resolve(), photos.resolve()
     _require_folder(base)
     _require_folder(photos)
+    photos_archive_path = _photos_archive_path(base, photos)
     photos_subfolder = (
         photos.relative_to(base)
         if photos != base and photos.is_relative_to(base)
@@ -225,6 +288,7 @@ def create_backup(
                     source.backup(target)
                     if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                         raise BackupError("Shared database failed its integrity check.")
+                    _validate_shared_photos(target, entries, photos_archive_path)
                 with (
                     snapshot.open("rb") as source,
                     out.open(
@@ -237,6 +301,10 @@ def create_backup(
                     "sha256": digest,
                 }
                 total += size
+            else:
+                _validate_standalone_photos(
+                    out, entries, config, photos_archive_path, scratch
+                )
             raw = _settings(config)
             out.writestr("settings.json", raw)
             entries["settings.json"] = {
@@ -271,23 +339,74 @@ def create_backup(
                     raise
         except FileExistsError as e:
             raise BackupError("The backup filename is already in use.") from e
+    return _record_backup(destination, created, len(entries), status_path)
+
+
+def _record_backup(path, created, file_count, status_path) -> BackupResult:
     warning = ""
     try:
         storage.atomic_write(
             status_path,
             json.dumps(
-                {
-                    "path": str(destination),
-                    "created_at": created,
-                    "file_count": len(entries),
-                }
+                {"path": str(path), "created_at": created, "file_count": file_count}
             ).encode("utf-8"),
         )
     except OSError as e:
         warning = (
             f"Backup created, but local last-backup status could not be saved: {e}"
         )
-    return BackupResult(destination, created, len(entries), warning)
+    return BackupResult(path, created, file_count, warning)
+
+
+def automatic_folder(config: Config, root: Path) -> Path:
+    paths = [config.base_dir.resolve(), config.photos_dir.resolve()]
+    key = hashlib.sha256(json.dumps([os.path.normcase(str(p)) for p in paths]).encode())
+    return root / key.hexdigest()[:24]
+
+
+def automatic_due(config: Config, now: datetime, root: Path) -> bool:
+    if config.sharing.mode == "join":
+        return False
+    folder = automatic_folder(config, root)
+    day = now.astimezone(UTC).date().isoformat()
+    return not any(p.is_file() for p in folder.glob(f"{day}-*.zip"))
+
+
+def create_automatic_backup(
+    config: Config,
+    *,
+    database=None,
+    now: datetime | None = None,
+    root: Path | None = None,
+    status_path: Path | None = None,
+) -> BackupResult | None:
+    """Make at most one scheduled snapshot per UTC day per data-root pair."""
+    now = now if now is not None else datetime.now(UTC)
+    root = root if root is not None else AUTO_ROOT
+    status_path = status_path if status_path is not None else STATUS_PATH
+    if not automatic_due(config, now, root):
+        return None
+    folder = automatic_folder(config, root).resolve()
+    if any(
+        folder.is_relative_to(p.resolve()) for p in (config.base_dir, config.photos_dir)
+    ):
+        raise BackupError("Automatic backups must be outside both working folders.")
+    folder.mkdir(parents=True, exist_ok=True)
+    day = now.astimezone(UTC).date().isoformat()
+    destination = folder / f"{day}-{uuid4().hex}.zip"
+    # Publish only finished snapshots. An interrupted attempt cannot suppress retries.
+    with tempfile.TemporaryDirectory(prefix=".pending-", dir=folder) as scratch:
+        pending = Path(scratch) / "backup.zip"
+        result = create_backup(
+            config,
+            pending,
+            database=database,
+            status_path=Path(scratch) / "status.json",
+        )
+        pending.rename(destination)
+    return _record_backup(
+        destination, result.created_at, result.file_count, status_path
+    )
 
 
 def _safe_relative_path(name: str) -> bool:
@@ -364,6 +483,40 @@ def _validate_archive(archive: zipfile.ZipFile) -> dict:
         ):
             raise BackupError("Invalid backup file metadata.")
     return manifest
+
+
+def automatic_photo_copy(
+    config: Config, auction: int, number: int, names: set[str]
+) -> dict[str, bytes]:
+    """Read only the matching lot from this folder pair's automatic backups."""
+    root = automatic_folder(config, AUTO_ROOT)
+    folder = (
+        _photos_archive_path(config.base_dir.resolve(), config.photos_dir.resolve())
+        / config.auction_photos_dir(auction).name
+    )
+    for path in sorted(root.glob("*.zip"), reverse=True):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                records = _validate_archive(archive)["files"]
+                saved = {
+                    Path(k).name
+                    for k in records
+                    if Path(k).parent == folder
+                    and image.lot_photo_index(number, Path(k).name) is not None
+                }
+                if saved != names:
+                    continue
+                result = {}
+                for name in names:
+                    key = (folder / name).as_posix()
+                    raw = archive.read(key)
+                    if hashlib.sha256(raw).hexdigest() != records[key]["sha256"]:
+                        raise BackupError("Invalid photo checksum")
+                    result[name] = raw
+                return result
+        except OSError, ValueError, zipfile.BadZipFile:
+            continue
+    return {}
 
 
 def restore_backup(source: Path, destination: Path) -> RestoreResult:

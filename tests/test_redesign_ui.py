@@ -71,13 +71,12 @@ def test_sidebar_search_filters_lots_and_explains_no_match(app):
     sidebar.deleteLater()
 
 
-def test_incomplete_lots_are_marked_until_title_and_condition_are_set(app):
-    assert missing_fields(Lot(1)) == ["Title", "Condition"]
-    assert missing_fields(Lot(1, title="Colt")) == ["Condition"]
-    assert missing_fields(Lot(1, title="Colt", condition="Good")) == []
+def test_incomplete_lots_are_marked_until_basic_fields_are_set(app):
+    complete = Lot(1000, title="Colt", condition="Good", owner="J. Smith")
+    assert missing_fields(complete) == []
     sidebar = LotSidebar()
     sidebar.populate({1000: [Lot(1000)]})
-    sidebar.update_lot(1000, Lot(1000, title="Colt", condition="Good"))
+    sidebar.update_lot(1000, complete)
     child = sidebar._lot_item(1000, 1000)
     assert child.data(0, Qt.ItemDataRole.UserRole + 4) == []
     sidebar.deleteLater()
@@ -86,8 +85,10 @@ def test_incomplete_lots_are_marked_until_title_and_condition_are_set(app):
 def test_previous_and_next_buttons_walk_lots_in_the_auction(window):
     window.create_auction()
     auction, first = window.auction_no, window.lot_no
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction)
     second = window.lot_no
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction)
     third = window.lot_no
     form = window.form
@@ -334,12 +335,32 @@ def _settle(app, rounds: int = 30) -> None:
         app.processEvents()
 
 
-def test_new_lot_button_adds_a_lot_to_the_open_auction(window):
+@pytest.mark.parametrize("owner", ["", "   "])
+def test_new_lot_requires_an_owner_on_the_open_lot(window, owner):
     window.create_auction()
     auction, first = window.auction_no, window.lot_no
-    window.form.new_lot_btn.click()
+    form = window.form
+    form.owner.setText(owner)
+    for start_lot in (
+        form.new_lot_btn.click,
+        lambda: window.sidebar.new_lot.emit(auction),
+        window.duplicate_current,
+        window.create_auction,
+    ):
+        form.consignment.set_expanded(False)
+        start_lot()
+        assert (window.auction_no, window.lot_no) == (auction, first)
+        assert [lot.lot_number for lot in window._lots(auction)] == [first]
+        assert not form.owner_required_hint.isHidden()
+        assert form.consignment.toggle.isChecked()
+
+    form.owner.setText("J. Smith")
+    assert form.owner_required_hint.isHidden()
+    form.new_lot_btn.click()
     assert window.auction_no == auction
     assert window.lot_no == first + 1
+    assert form.owner.text() == ""
+    assert window._lots(auction)[0].owner == "J. Smith"
 
 
 @pytest.mark.parametrize("research", [False, True])

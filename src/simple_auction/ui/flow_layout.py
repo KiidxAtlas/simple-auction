@@ -1,7 +1,7 @@
 """A layout that places widgets left to right and wraps them onto new rows."""
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
-from PySide6.QtWidgets import QLayout, QLayoutItem, QWidget
+from PySide6.QtWidgets import QLayout, QLayoutItem, QSizePolicy, QSpacerItem, QWidget
 
 
 class FlowLayout(QLayout):
@@ -56,7 +56,11 @@ class FlowLayout(QLayout):
         ]
 
     def _arrange(self, rect: QRect, *, move: bool) -> int:
-        """Lay items out in rows (each vertically centered); returns the height."""
+        """Lay items out in rows (each vertically centered); returns the height.
+
+        A horizontally expanding spacer (addStretch) takes the room left in
+        its row, so items after it sit at the right edge until the row wraps.
+        """
         margins = self.contentsMargins()
         area = rect.adjusted(
             margins.left(), margins.top(), -margins.right(), -margins.bottom()
@@ -75,11 +79,29 @@ class FlowLayout(QLayout):
         y = area.y()
         for row in rows:
             height = max((hint.height() for _item, hint in row), default=0)
+            used = sum(hint.width() for _item, hint in row) + gap * (len(row) - 1)
+            stretches = [item for item, _hint in row if _is_stretch(item)]
+            spare = max(0, area.width() - used) // max(1, len(stretches))
             x = area.x()
             for item, hint in row:
+                if item in stretches:
+                    x += spare
                 if move:
                     top = y + (height - hint.height()) // 2
                     item.setGeometry(QRect(QPoint(x, top), hint))
                 x += hint.width() + gap
             y += height + gap
         return max(0, y - gap - area.y()) + margins.top() + margins.bottom()
+
+    def addStretch(self) -> None:
+        """Push the following items in the row to its right edge."""
+        self.addItem(
+            QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        )
+
+
+def _is_stretch(item: QLayoutItem) -> bool:
+    spacer = item.spacerItem()
+    return spacer is not None and bool(
+        spacer.expandingDirections() & Qt.Orientation.Horizontal
+    )

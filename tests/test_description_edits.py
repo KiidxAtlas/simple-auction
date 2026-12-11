@@ -62,6 +62,7 @@ def test_deleted_and_partially_edited_description_text_stays_saved(window, edite
     form.model.editingFinished.emit()
     assert form.desc.toPlainText() == edited
     assert window.flush()
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert form.desc.toPlainText() == edited
@@ -144,6 +145,7 @@ def test_explicit_condition_selection_restores_deleted_wording(window, condition
     assert form.desc.toPlainText().count(expected_desc) == 1
     assert window.flush()
     auction, number = window.auction_no, window.lot_no
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert expected_title in form.title.text()
@@ -223,6 +225,7 @@ def test_live_field_clearing_preserves_handwritten_text_through_reopen(window):
     assert "Keep these inspection notes." in form.desc.toPlainText()
     assert window.flush()
     auction, number = window.auction_no, window.lot_no
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert "Hand Inspected" in form.title.text()
@@ -257,6 +260,7 @@ def _choose_condition(window, name):
     form.condition.activated.emit(index)
     assert window.flush()
     auction, number = window.auction_no, window.lot_no
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert form.condition.currentText() == name

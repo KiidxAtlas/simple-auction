@@ -25,19 +25,26 @@ def image_name(lot_number: int, index: int) -> str:
     return str(lot_number) if index == 0 else f"{lot_number}-{index}"
 
 
+def lot_photo_index(lot_number: int, name: str) -> int | None:
+    match = re.fullmatch(rf"{lot_number}(?:-([0-9]+))?\.jpe?g", name, re.IGNORECASE)
+    return int(match[1] or 0) if match else None
+
+
 def lot_photo_files(lot_number: int, folder: Path) -> list[Path]:
-    """Processed photos on disk for a lot, in order: 41001.jpg, 41001-1.jpg, ..."""
-    if not folder.exists():
-        return []
+    """Find numbered JPEGs for this lot, regardless of extension spelling."""
+    found = []
+    for path in folder.glob(f"{lot_number}*"):
+        index = lot_photo_index(lot_number, path.name)
+        if index is not None and path.is_file():
+            found.append((index, path))
+    return [path for _, path in sorted(found)]
 
-    def index(p: Path) -> int | None:
-        if p.stem == str(lot_number):
-            return 0
-        prefix, _, n = p.stem.rpartition("-")
-        return int(n) if prefix == str(lot_number) and n.isdigit() else None
 
-    found = [(index(p), p) for p in folder.glob(f"{lot_number}*.jpg")]
-    return [p for i, p in sorted((i, p) for i, p in found if i is not None)]
+def saved_photo_target(target: Path, existing: list[Path]) -> Path:
+    """Reuse the actual filename when a case-insensitive volume aliases it."""
+    if target not in existing and target.exists():
+        return next((p for p in existing if p.name.lower() == target.name), target)
+    return target
 
 
 def process_photos(
@@ -79,8 +86,9 @@ def prepare_photos(
     """Encode/validate the entire new photo set without deleting or renaming."""
     changes: dict[Path, bytes | None] = {}
     out = []
+    existing = lot_photo_files(lot_number, dest)
     for i, src in enumerate(photos):
-        target = dest / f"{image_name(lot_number, i)}.jpg"
+        target = saved_photo_target(dest / f"{image_name(lot_number, i)}.jpg", existing)
         if src.parent.resolve() == dest.resolve():
             # Already ours: keep as is when it meets the standard, otherwise
             # bring it into line (also catches corrupt files before a commit).
@@ -91,7 +99,7 @@ def prepare_photos(
         if not target.exists() or target.read_bytes() != data:
             changes[target] = data
         out.append(target)
-    for old in lot_photo_files(lot_number, dest):
+    for old in existing:
         if old not in out:
             changes[old] = None
     return changes, out
@@ -176,7 +184,11 @@ def photo_info(path: Path) -> tuple[int, int, int] | None:
     return width, height, size
 
 
-_LOT_PHOTO = re.compile(r"\d+(-\d+)?\.jpg", re.IGNORECASE)
+_LOT_PHOTO = re.compile(r"[0-9]+(-[0-9]+)?\.jpe?g", re.IGNORECASE)
+
+
+def is_numbered_photo(path: Path) -> bool:
+    return _LOT_PHOTO.fullmatch(path.name) is not None and path.is_file()
 
 
 def fix_library(photos_dir: Path) -> int:

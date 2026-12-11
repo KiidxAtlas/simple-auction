@@ -126,6 +126,7 @@ def test_undo_brings_a_deleted_lot_back(window):
     window.form.make.setText("Colt")
     window.form.serial.setText("S1")
     assert window.flush()
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction)
     second = window.lot_no
     window.delete_items([(auction, first)])
@@ -160,6 +161,7 @@ def ready_lot(number, **changes):
         "serial": f"S{number}",
         "title": "Colt Python",
         "condition": "Good",
+        "owner": "J. Smith",
         "dossier": approved,
         "photos": [Path(f"photo{number}.jpg")],
     }
@@ -302,6 +304,8 @@ def test_version_history_opens_for_the_current_lot_only(window, monkeypatch):
     calls = []
 
     class FakeRecoveryDialog:
+        photos_restored = False
+
         def __init__(self, config, client, parent, **kwargs):
             calls.append(kwargs)
 

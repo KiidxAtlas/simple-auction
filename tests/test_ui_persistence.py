@@ -72,6 +72,7 @@ def test_export_does_not_overwrite_a_managed_workbook(
     window.form.serial.setText("keep me")
     assert window.flush()
     if other_auction:
+        window.form.owner.setText("J. Smith")
         window.create_auction()
     destination = window._path(window.auction_no)
     original = destination.read_bytes()
@@ -213,6 +214,7 @@ def test_description_after_condition_survives_edit_save_and_reopen(window, suffi
     form.title.editingFinished.emit()
     assert form.desc.toPlainText() == expected
     assert window.flush()
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert form.desc.toPlainText() == expected
@@ -256,6 +258,7 @@ def test_manually_edited_condition_sentence_is_not_rebuilt_on_reopen(window):
     form.title.editingFinished.emit()
     assert form.desc.toPlainText() == expected
     assert window.flush()
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert form.desc.toPlainText() == expected
@@ -270,6 +273,7 @@ def test_create_edit_flush_navigate_and_delete_work_end_to_end(window, monkeypat
     assert window.flush()
     assert not window.form.is_dirty()
     assert excel.load_auction(window._path(auction_no))[0].title == "First Lot"
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction_no)
     assert window.lot_no != lot_no
     window.open_lot(auction_no, lot_no)
@@ -321,6 +325,7 @@ def test_save_while_typing_in_a_field_does_not_duplicate_title_text(window):
     saved = excel.load_auction(window._path(auction_no))[0]
     assert saved.title == "Colt Python Nice Gun"
     window._autosave.stop()
+    form.owner.setText("J. Smith")
     window.create_lot(auction_no)
     window._autosave.stop()
     window.open_lot(auction_no, lot_no)
@@ -523,6 +528,7 @@ def test_opening_a_saved_lot_repairs_generated_duplicates_and_persists_them(wind
         serial="A1",
         ca_legality="Legal for CA",
         title_fields=list(window.config.title_fields),
+        owner="J. Smith",
     )
     catalogue.save(
         window._path(auction_no),
@@ -530,6 +536,7 @@ def test_opening_a_saved_lot_repairs_generated_duplicates_and_persists_them(wind
         window._images_dir(auction_no),
         lot,
     )
+    window.form.owner.setText(lot.owner)
     window.form.mark_saved()
     window.create_lot(auction_no)
     window.open_lot(auction_no, lot_no)

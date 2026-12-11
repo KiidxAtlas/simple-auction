@@ -65,12 +65,14 @@ from simple_auction.services.title_layout import (
     DEFAULT_DESC_FIELDS,
     DEFAULT_FIELDS,
     GUN_TYPES,
+    PREVIOUS_DEFAULT_DESC_FIELDS,
     CustomField,
     desc_line_map,
     is_custom_key,
     is_shotgun_type,
     labels,
     prefixes,
+    repair_description,
     update_desc_fields,
     update_title,
     validate,
@@ -146,6 +148,7 @@ class _Disclosure(QFrame):
         layout.setContentsMargins(18, 12, 18, 12)
         layout.setSpacing(10)
         self.toggle = QPushButton()
+        self.toggle.setObjectName("disclosure")
         self.toggle.setCheckable(True)
         self.toggle.setAccessibleName(title)
         self.content = QWidget()
@@ -313,7 +316,7 @@ SAVE_DETAILS = "Details…"
 CHOKE_SIZE = strings.CHOKE_SIZE
 CHOKE_SIZE_PLACEHOLDER = strings.CHOKE_SIZE_PLACEHOLDER
 CHOKE_SIZE_MISSING = strings.CHOKE_SIZE_MISSING
-LISTING_HINT = "Auto-filled parts follow the fields above; words you type are kept."
+LISTING_HINT = "Auto-filled parts follow the fields; words you type are kept."
 REBUILD = "Rebuild from details…"
 REBUILD_TIP = (
     "Rewrite the auto-filled title and description from the fields above. "
@@ -479,8 +482,8 @@ class LotForm(QWidget):
         self.save_details_btn = QPushButton(SAVE_DETAILS)
         self.save_details_btn.clicked.connect(self.save_details_requested)
         self.save_details_btn.hide()
-        # Long save errors wrap instead of widening the header.
-        self.save_state.setWordWrap(True)
+        # Long save errors wrap (see set_save_state); normal states stay one line.
+        self.save_state.setWordWrap(False)
         self._crumbs = FlowLayout(spacing=8)
         self._crumbs.setSpacing(12)
         self._crumbs.addWidget(self.subtitle)
@@ -656,10 +659,14 @@ class LotForm(QWidget):
         self.c_and_r.clicked.connect(self._apply_title_fields)
 
         # One card for what the item is, three short fields to a row when
-        # there's room, so the listing below needs no scrolling to reach.
+        # there's room. Serial comes first: its lookup can fill make, model
+        # and year below it.
+        self.c_and_r.setAccessibleName(strings.C_AND_R_TIP)
         self.identification_card, id_layout = _card(strings.IDENTIFICATION_CARD)
         self.id_grid = _FieldGrid(
             [
+                (_field(strings.SERIAL, serial_box, buddy=self.serial), True),
+                (self.lookup_hint, True),
                 (_field(strings.MAKE, self.make), False),
                 (_field(strings.MODEL, self.model), False),
                 (_field(strings.CALIBER, self.caliber), False),
@@ -667,13 +674,13 @@ class LotForm(QWidget):
                 (_field(strings.BARREL_LENGTH, self.barrel_length), False),
                 (_field(strings.YEAR, self.year), False),
                 (self.choke_row, True),
-                (_field(strings.C_AND_R, self.c_and_r), False),
-                (_field(strings.SERIAL, serial_box, buddy=self.serial), True),
-                (self.lookup_hint, True),
+                (self.c_and_r, True),
             ],
             max_columns=3,
         )
         id_layout.addWidget(self.id_grid)
+        # The card matches Listing's height; spare room goes below the fields.
+        id_layout.addStretch(1)
         self.id_grid.set_item_shown(self.choke_row, False)
         self.choke_box.hide()
         self.choke_type_box.hide()
@@ -742,13 +749,17 @@ class LotForm(QWidget):
         )
         hint_row = QHBoxLayout()
         hint_row.setSpacing(8)
+        # The guidance lives in the badges' and button's tooltips, keeping
+        # the card quiet; the label stays for screen readers.
         self.listing_hint = QLabel(LISTING_HINT)
         self.listing_hint.setObjectName("fieldHint")
         self.listing_hint.setWordWrap(True)
+        self.listing_hint.hide()
         self.rebuild_btn = QPushButton(REBUILD)
-        self.rebuild_btn.setToolTip(REBUILD_TIP)
+        self.rebuild_btn.setToolTip(f"{REBUILD_TIP}\n{LISTING_HINT}")
+        self.rebuild_btn.setAccessibleDescription(LISTING_HINT)
         self.rebuild_btn.clicked.connect(self._rebuild_from_details)
-        hint_row.addWidget(self.listing_hint, 1)
+        hint_row.addStretch(1)
         hint_row.addWidget(self.rebuild_btn)
         listing_layout.addLayout(hint_row)
         self.listing_note = QLabel()
@@ -770,6 +781,7 @@ class LotForm(QWidget):
         photo_bar.addWidget(photos_title_row)
         photo_bar.addWidget(add_photos)
         photo_tools = QPushButton("Photo tools")
+        theme.set_icon(photo_tools, "image")
         photo_menu = QMenu(photo_tools)
         photo_menu.addAction(strings.PHOTO_PREVIEW, self._preview_photo)
         photo_menu.addAction(
@@ -782,7 +794,20 @@ class LotForm(QWidget):
         photo_menu.addAction("Phone photo intake…", self.phone_requested.emit)
         photo_tools.setMenu(photo_menu)
         photo_bar.addWidget(photo_tools)
+        self.restore_photos = QPushButton("Restore missing photos")
+        self.restore_photos.setObjectName("primary")
+        self.restore_photos.hide()
+        photo_bar.addWidget(self.restore_photos)
         photos_layout.insertWidget(0, photo_actions)
+        self.photo_warning = QLabel()
+        self.photo_warning.setObjectName("chip")
+        self.photo_warning.setProperty("state", "warning")
+        self.photo_warning.setWordWrap(True)
+        self.photo_warning.hide()
+        photos_layout.insertWidget(1, self.photo_warning)
+        self.reload_photos = QPushButton("Reload saved photos…")
+        self.reload_photos.hide()
+        photos_layout.insertWidget(2, self.reload_photos)
         self.photo_drop = _PhotoDrop()
         self.photo_drop.dropped.connect(self._add_photos)
         drop_layout = QVBoxLayout(self.photo_drop)
@@ -854,6 +879,12 @@ class LotForm(QWidget):
                 ]
             )
         )
+        self.owner_required_hint = QLabel(strings.OWNER_REQUIRED_FOR_NEW_LOT)
+        self.owner_required_hint.setObjectName("fieldHint")
+        self.owner_required_hint.setWordWrap(True)
+        self.owner_required_hint.hide()
+        self.consignment.body.addWidget(self.owner_required_hint)
+        self.owner.textChanged.connect(self._clear_owner_required)
 
         # Identification and Listing share a row and equal dimensions. Photos
         # sit below Identification; both rows stack in narrow windows.
@@ -1006,6 +1037,7 @@ class LotForm(QWidget):
         self._applied_condition_note = option.note if option else ""
         self.title.setText(lot.title)
         self.desc.setPlainText(lot.desc)
+        self.owner_required_hint.hide()
         self.owner.setText(lot.owner)
         self.book_no.setText(lot.book_no)
         self.year.setText("" if lot.year is None else str(lot.year))
@@ -1061,6 +1093,7 @@ class LotForm(QWidget):
         # the user deleted isn't put back: it's only written when its value
         # changes.
         self._apply_condition()
+        self._repair_description()
 
     def renumber(self, lot_number: int, auction_no: int) -> None:
         """Show the number the host gave a lot created offline, keeping edits."""
@@ -1106,6 +1139,16 @@ class LotForm(QWidget):
         """Advance the photo baseline without overriding newer edits."""
         self._saved_photos = list(photos)
 
+    def set_photo_warning(
+        self, message: str, *, can_reload: bool = False, can_restore: bool = False
+    ) -> None:
+        self.restore_photos.setVisible(can_restore)
+        self.photo_warning.setText(message)
+        self.photo_warning.setVisible(bool(message))
+        self.reload_photos.setVisible(can_reload)
+        self.photo_empty.setVisible(not self._photos and not message)
+        self.photo_drop.setVisible(bool(self._photos) or not message)
+
     def set_photos(self, photos: list[Path]) -> None:
         """Swap in the saved photo paths without counting it as an edit."""
         self._photos = list(photos)
@@ -1115,6 +1158,7 @@ class LotForm(QWidget):
         """state is "saved", "pending" or "error" (styled in styles.qss).
         Retry and Details appear only when a save has failed."""
         self.save_state.setText(text)
+        self.save_state.setWordWrap(state == "error")
         self.save_state.setProperty("state", state)
         self.save_state.style().unpolish(self.save_state)
         self.save_state.style().polish(self.save_state)
@@ -1231,6 +1275,7 @@ class LotForm(QWidget):
         """Collect with generated title parts matching the saved fields,
         including programmatic changes that did not emit textEdited."""
         self._apply_title_fields()
+        self._repair_description()
         return self.collect()
 
     def set_custom_fields(self, fields: list[CustomField]) -> None:
@@ -1490,6 +1535,27 @@ class LotForm(QWidget):
         self._apply_desc_fields(self.collect())
         self._apply_condition()
 
+    def _repair_description(self) -> None:
+        if self._lot is None:
+            return
+        fields = list(
+            dict.fromkeys([*self._desc_fields, *PREVIOUS_DEFAULT_DESC_FIELDS])
+        )
+        lines = desc_line_map(self.collect(), fields, labels(self._custom_fields))
+        text = self.desc.toPlainText()
+        repaired = repair_description(
+            text, lines, self._applied_condition, self._applied_condition_note
+        )
+        if repaired != text:
+            cursor = self.desc.textCursor()
+            position = cursor.position()
+            cursor.select(cursor.SelectionType.Document)
+            cursor.insertText(repaired)
+            cursor.setPosition(min(position, self.desc.document().characterCount() - 1))
+            self.desc.setTextCursor(cursor)
+            self.listing_note.setText(LISTING_UPDATED)
+            self.listing_note.show()
+
     def _desc_with_fields(
         self, text: str, new: dict[str, str], new_labels: dict[str, str]
     ) -> str:
@@ -1705,6 +1771,16 @@ class LotForm(QWidget):
         )
         self.duplicate_button.setVisible(count > 0)
 
+    def show_owner_required(self) -> None:
+        self.consignment.set_expanded(True)
+        self.owner_required_hint.show()
+        self.owner.setFocus()
+        self.scroll.ensureWidgetVisible(self.owner_required_hint)
+
+    def _clear_owner_required(self, text: str) -> None:
+        if text.strip():
+            self.owner_required_hint.hide()
+
     def focus_field(self, name: str) -> None:
         """Scroll to and focus the field an AI check finding names."""
         key = check_findings.field_key(name, self._custom_fields)
@@ -1895,7 +1971,8 @@ class LotForm(QWidget):
             self.photo_list.addItem(item)
         has_photos = bool(self._photos)
         self.photo_list.setVisible(has_photos)
-        self.photo_empty.setVisible(not has_photos)
+        self.photo_empty.setVisible(not has_photos and not self.photo_warning.text())
+        self.photo_drop.setVisible(has_photos or not self.photo_warning.text())
         self.photos_more_hint.setVisible(has_photos)
         self.photos_hint.setText(strings.NO_PHOTOS)
         self._fit_photos()

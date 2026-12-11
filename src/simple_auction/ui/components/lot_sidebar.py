@@ -42,12 +42,13 @@ Selection = tuple[int, int | None]
 
 
 def missing_fields(lot: models.Lot) -> list[str]:
-    """What a lot still needs before it's ready to list."""
+    """Basic fields the catalogue sidebar checks for each lot."""
     return [
         label
         for label, value in (
             (strings.TITLE, lot.title),
             (strings.CONDITION, lot.condition),
+            (strings.OWNER, lot.owner),
         )
         if not value.strip()
     ]
@@ -143,7 +144,8 @@ class LotSidebar(QFrame):
         layout.addSpacing(10)
         layout.addWidget(self.search)
         layout.addSpacing(8)
-        layout.addWidget(self.attention)
+        # A chip, not a full-width bar: it filters, it is not an input.
+        layout.addWidget(self.attention, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addSpacing(16)
         layout.addWidget(section)
         layout.addSpacing(6)
@@ -531,7 +533,7 @@ class _TreeDelegate(QStyledItemDelegate):
             painter.drawText(number_rect, Qt.AlignmentFlag.AlignVCenter, lot_text)
             findings = index.data(FINDINGS_ROLE) or []
             right = row.right() - 8
-            badge = None
+            badge = dot = None
             if findings:
                 badge_text = str(len(findings))
                 height = painter.fontMetrics().height() + 2
@@ -554,6 +556,15 @@ class _TreeDelegate(QStyledItemDelegate):
                         1.5,
                         1.5,
                     )
+            elif index.data(MISSING_ROLE):
+                # An amber dot: the lot still lacks a basic field (see tooltip).
+                dot = QRect(
+                    right - self.DOT,
+                    row.center().y() - self.DOT // 2,
+                    self.DOT,
+                    self.DOT,
+                )
+                right = dot.left() - 6
             title_rect = QRect(
                 number_rect.right() + 6,
                 row.top(),
@@ -584,6 +595,10 @@ class _TreeDelegate(QStyledItemDelegate):
                 painter.setFont(font)
                 painter.setPen(QColor("#ffffff"))
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, badge_text)
+            elif dot is not None:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(c.warning))
+                painter.drawEllipse(dot)
         painter.restore()
 
     def _paint_chevron(

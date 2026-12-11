@@ -12,6 +12,12 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel, QLineEdit
 from shiboken6 import isValid
 
 SPACING = 12
+# One spacing scale for layouts: use these rather than one-off margins.
+SPACE_XS = 4
+SPACE_SM = 8
+SPACE_MD = 12
+SPACE_LG = 16
+SPACE_XL = 24
 RADIUS = 10
 SIDEBAR_WIDTH = 280  # starting widths; both can be dragged
 SIDEBAR_MIN_WIDTH = 200

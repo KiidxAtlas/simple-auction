@@ -79,7 +79,7 @@ def decode_photos(payload):
     result = {}
     for name, raw in payload.get("photos", {}).items():
         if not isinstance(name, str) or not re.fullmatch(
-            r"[0-9]+(?:-[0-9]+)?\.jpg", name
+            r"[0-9]+(?:-[0-9]+)?\.jpe?g", name, re.IGNORECASE
         ):
             raise ValueError("Unsafe archived photo name")
         result[name] = base64.b64decode(raw, validate=True)
@@ -141,6 +141,163 @@ def restore_local(config, identity):
         }
         catalogue.restore(workbook, details, lots, targets)
         return auction
+
+
+def photo_copy_path(details: Path, number: int) -> Path:
+    return details.with_suffix(".photo-copies") / f"{number}.json"
+
+
+def photo_copy(photos: dict[Path, bytes]) -> bytes:
+    return json.dumps({"photos": photo_data(photos)}).encode()
+
+
+def _previous_photos(config, auction, number, names):
+    from simple_auction.services import backup
+
+    with connect(config.data_dir) as db:
+        rows = db.execute(
+            "SELECT kind,payload FROM recovery WHERE auction=? ORDER BY created DESC",
+            (auction,),
+        )
+        for kind, encoded in rows:
+            payload = json.loads(encoded)
+            if not any(lot.get("lot_number") == number for lot in payload["lots"]):
+                continue
+            if kind != "revision":
+                # The number may have been reused since a deletion.
+                return {}
+            if set(payload.get("photos", {})) == names:
+                return decode_photos(payload)
+    return backup.automatic_photo_copy(config, auction, number, names)
+
+
+def restore_missing_photos(config, auction, number):
+    """Fill recorded holes only. Never replace existing files or lot text."""
+    from simple_auction.services import (
+        catalogue,
+        excel,
+        image,
+        lot_details,
+        network,
+        photo_state,
+    )
+
+    network.number(auction)
+    network.number(number)
+    if config.sharing.mode != "off" or (config.data_dir / "shared.sqlite3").exists():
+        raise ValueError("Restore shared photos on the host from a backup.")
+    workbook = excel.auction_path(config.auctions_dir, auction)
+    details = lot_details.details_path(config.data_dir, auction)
+    folder = config.auction_photos_dir(auction)
+    with storage.lock:
+        if not any(
+            lot.lot_number == number for lot in catalogue.load(workbook, details)
+        ):
+            raise ValueError("This lot no longer exists.")
+        expected = photo_state.read_expectations(
+            photo_state.manifest_path(details)
+        ).get(number, [])
+        state = photo_state.inspect(folder, number, expected)
+        if not state.available or folder.is_symlink():
+            raise ValueError("Reconnect the original Photos folder before restoring.")
+        if not state.missing:
+            return state
+        copy = photo_copy_path(details, number)
+        if copy.exists():
+            photos = decode_photos(json.loads(copy.read_bytes()))
+        else:
+            photos = _previous_photos(config, auction, number, set(expected))
+            if any(photos.get(p.name) != p.read_bytes() for p in state.files):
+                return state
+        targets = {
+            folder / name: photos[name] for name in state.missing if name in photos
+        }
+        if not targets:
+            return state
+        occupied = {image.lot_photo_index(number, p.name) for p in state.files}
+        for path, raw in targets.items():
+            index = image.lot_photo_index(number, path.name)
+            if path.exists() or path.is_symlink() or index in occupied:
+                raise ValueError("Photo filenames conflict; nothing was overwritten.")
+            occupied.add(index)
+            image.fit_saved(raw)
+        storage.commit(targets, storage.journal_path(workbook))
+        return photo_state.inspect(folder, number, expected)
+
+
+def restore_lot_photos(config, identity, auction, number):
+    """Copy a selected standalone revision's photos into an existing empty lot."""
+    from simple_auction.services import (
+        catalogue,
+        excel,
+        image,
+        lot_details,
+        network,
+        photo_state,
+    )
+
+    network.number(auction)
+    network.number(number)
+    if config.sharing.mode != "off" or (config.data_dir / "shared.sqlite3").exists():
+        raise ValueError(
+            "For shared lots, export the snapshot and add its photos in the lot editor."
+        )
+    workbook = excel.auction_path(config.auctions_dir, auction)
+    details = lot_details.details_path(config.data_dir, auction)
+    folder = config.auction_photos_dir(auction)
+    with storage.lock, connect(config.data_dir) as db:
+        kind, saved_auction, payload = get(db, identity)
+        if (
+            kind != "revision"
+            or auction != saved_auction
+            or not any(lot.get("lot_number") == number for lot in payload["lots"])
+        ):
+            raise ValueError("Choose a saved revision of this lot.")
+        if not any(
+            lot.lot_number == number for lot in catalogue.load(workbook, details)
+        ):
+            raise ValueError("This lot no longer exists; nothing was restored.")
+        if folder.is_symlink() or image.lot_photo_files(number, folder):
+            raise ValueError(
+                "The photo folder is linked or the lot already has photos; nothing was overwritten."
+            )
+        photos = {
+            folder / name: raw
+            for name, raw in decode_photos(payload).items()
+            if image.lot_photo_index(number, name) is not None
+        }
+        if not photos:
+            raise ValueError(
+                "This revision has no photos for this lot. Try an older revision."
+            )
+        if len({p.name.casefold() for p in photos}) != len(photos) or any(
+            p.exists() or p.is_symlink() for p in photos
+        ):
+            raise ValueError("Photo filenames conflict; nothing was overwritten.")
+        for raw in photos.values():
+            image.fit_saved(
+                raw
+            )  # Validate before writing; restore exact archived bytes.
+        if not config.photos_dir.is_dir():
+            raise ValueError(
+                "The Photos folder is unavailable. Reconnect it before restoring."
+            )
+        manifest = photo_state.manifest_path(details)
+        expectations = photo_state.read_expectations(manifest)
+        # An older revision may contain fewer photos than the set that went
+        # missing. Do not erase any surviving expectations in that case.
+        expectations[number] = sorted(
+            set(expectations.get(number, ())) | {p.name for p in photos}
+        )
+        storage.commit(
+            {
+                **photos,
+                manifest: photo_state.encode(expectations),
+                photo_copy_path(details, number): photo_copy(photos),
+            },
+            storage.journal_path(workbook),
+        )
+        return len(photos)
 
 
 def export_snapshot(payload, destination):

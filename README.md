@@ -25,8 +25,8 @@ The toolbar wraps on smaller windows and is hidden outside Catalogue.
 Short confirmations appear briefly at the bottom of the window.
 
 In the catalogue, the sidebar has **New auction**, import, and search by number
-or title. **Needs attention** filters lots missing a title or condition or with
-open AI check findings. Missing listing fields are highlighted in red directly in
+or title. **Needs attention** filters lots missing a title, condition, or owner,
+or with open AI check findings. Missing listing fields are highlighted in red directly in
 the editor; there is no separate evidence or publication-approval workflow.
 New lots start with a blank Condition. All condition options have
 empty description notes by default, so even explicitly selecting a condition adds
@@ -55,6 +55,8 @@ lives in the auction toolbar. Right-click a lot or auction in the sidebar for Ne
 Export and Delete; the sidebar list can also be used with the keyboard (arrows,
 Return to open or close an auction). On narrow windows the editor reflows into one
 column instead of cutting fields off.
+Fill in **Owner** under **Consignment** on the open lot before starting another.
+You can still save an unfinished lot or open an existing one without an owner.
 
 Saved imported photos use their lot number and photo order: `41001.jpg`,
 `41001-1.jpg`, `41001-2.jpg`, and so on. The sharing host also maintains these
@@ -69,9 +71,10 @@ use content hashes; do not rename or delete them. Original import files are not 
 
 Press **Ctrl+D** (or **⋯ → Duplicate this lot**) to start a new lot from this lot's make,
 model, condition and consignment; **Ctrl+G** jumps to the search box, and Enter there
-opens the lot with that number. After deleting lots, **Undo** in the notice brings them
+opens the lot with that number. **Ctrl+K** opens a command palette: type a few words to
+run any command or jump to a lot by number, make or model. After deleting lots, **Undo** in the notice brings them
 back (with their photos) for a few seconds. The **Needs attention (N)** chip under the
-search box filters lots missing a title or condition, or with open AI findings.
+search box filters lots missing a title, condition, or owner, or with open AI findings.
 **⋯ → Keyboard shortcuts…** lists them all.
 With a sidebar row focused, **Shift+F10** or the **Menu** key opens its context
 menu, including **New lot** for that auction.
@@ -586,9 +589,29 @@ location. Workbook access failures retry automatically; other failures offer an
 explicit retry. The last successful save time is shown when available in this session.
 Do not quit while edits remain unsaved.
 
-Use the lot's **⋯ → Version history…** for its saved revisions. Recovery remains
-non-destructive: review or export a snapshot, then copy wanted text or photos back.
-**Recover deleted items…** and **Back up now…** are also in the catalogue toolbar.
+If photos disappear, first check that **Settings** points to the original Photos
+folder (or that the shared host is connected). Numbered `.jpg`, `.JPG` and `.jpeg`
+files in the auction's photo folder are recognized without moving them.
+Settings warns before switching to an unavailable folder, or a standalone folder
+that appears empty or lacks the existing numbered photos. Standalone lots track
+their saved filenames (older photos are learned when a lot is opened). If a known
+photo is missing, the lot shows a warning. If files change on disk while you edit
+photos, saving stops; **Reload saved photos…** keeps text edits but asks before
+discarding pending photo edits.
+Press **Restore missing photos** on the lot to fill missing filenames without
+replacing intact photos or editing lot details. Standalone photo saves now keep
+a recovery copy in the data folder. For older sets without that copy, the app
+looks for matching Version History photos or automatic backups from the same
+folders. Check restored images, especially if filenames have been reused.
+Without a saved copy the app cannot recreate a missing image.
+
+Opening and saving lots also repairs repeated generated listing text and spacing
+in recognized field lines. Handwritten notes and edited values are left alone.
+
+For an empty standalone lot, open **⋯ → Version history…**, choose a revision
+that contains photos (use **Show contents** to check), then select **Restore photos
+only…**. This leaves the current lot details and all other lots alone. For a shared
+lot, or one that already has photos, export a snapshot and add wanted photos manually.
 
 **Tools → Recover deleted items…** retains deleted catalogue lots and auctions,
 including saved lot details, research data and photos, across app restarts.
@@ -620,6 +643,17 @@ against losing the working disk. History starts with this feature; earlier delet
 require an existing full backup or the operating system's Trash/Recycle Bin.
 This covers catalogue deletion and previous saved lot revisions, not arbitrary
 external file deletion, unsaved typing, or shipping-history rollback.
+
+On a standalone computer or the shared host, the app checks for a daily automatic
+backup while it is open, after saving any pending work. Find the copies in
+**Tools → Backup and restore**; they are kept in `automatic-backups` next to the
+app's settings, grouped by catalogue and photo folder. The app does not delete
+these ZIPs automatically, so review their disk usage periodically. Use **Back up
+now…** to keep a separate copy on another drive. To look for older photos in a ZIP,
+restore it **into a new folder** and add the wanted images to the live lot without
+switching the app to the restored catalogue.
+Backups stop rather than report success if a tracked standalone photo is missing,
+or a shared photo referenced by the database is missing or fails its checksum.
 
 - Saving validates all photos and the lot-details JSON before changing files.
   Workbooks, details and photos are committed together, with rollback if a write

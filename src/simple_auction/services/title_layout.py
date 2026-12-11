@@ -215,12 +215,20 @@ def field_text(lot: Lot, key: str) -> str:
     return "" if key == "ca_legality" and text == "N/A" else text
 
 
+def _single_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _label(value: str) -> str:
+    return _single_line(value).rstrip(": ")
+
+
 def desc_line_map(
     lot: Lot, fields: list[str], label_for: dict[str, str]
 ) -> dict[str, str]:
     """{field key: "Make: Colt"} for each filled field, in layout order."""
     return {
-        key: f"{label_for.get(key, key)}: {text}"
+        key: f"{_label(label_for.get(key, key))}: {_single_line(text)}"
         for key in fields
         if (text := field_text(lot, key))
     }
@@ -228,14 +236,54 @@ def desc_line_map(
 
 def desc_lines(lot: Lot, fields: list[str], label_for: dict[str, str]) -> list[str]:
     """The generated start of the description: "Make: Colt", one per filled field."""
-    return list(desc_line_map(lot, fields, label_for).values())
+    return list(dict.fromkeys(desc_line_map(lot, fields, label_for).values()))
 
 
 def has_desc_line(desc: str, label: str) -> bool:
     """Whether the description has a "<label>: ..." line."""
-    if not label:
-        return False
-    return re.search(rf"^{re.escape(label)}:", desc, re.MULTILINE) is not None
+    label = _label(label)
+    return (
+        bool(label)
+        and re.search(
+            rf"^[ \t]*{re.escape(label)}[ \t]*:", desc, re.MULTILINE | re.IGNORECASE
+        )
+        is not None
+    )
+
+
+def repair_description(
+    text: str, generated_lines: dict[str, str], condition: str = "", note: str = ""
+) -> str:
+    """Repair only complete generated lines, in place, never restoring deletions.
+
+    Compare label spacing and case flexibly, but require the entire value,
+    including its case, so edited lines and appended notes remain manual.
+    """
+
+    def identity(line: str) -> tuple[str, str]:
+        label, _, value = line.partition(":")
+        return _label(label).casefold(), _single_line(value.lstrip(":"))
+
+    owned = {identity(line): line for line in generated_lines.values()}
+    if condition and note.strip():
+        sentence = f"Condition: {condition}. {note.strip()}"
+        owned[identity(sentence)] = sentence
+    if not owned:
+        return text
+
+    result = []
+    seen = set()
+    for line in text.replace("\r\n", "\n").split("\n"):
+        canonical = owned.get(identity(line)) if ":" in line else None
+        if canonical is None:
+            result.append(line)
+        elif canonical not in seen:
+            result.append(canonical)
+            seen.add(canonical)
+        elif result and not result[-1].strip():
+            # Drop the separator belonging to the extra copy, not the prose.
+            result.pop()
+    return "\n".join(result)
 
 
 def update_desc(
@@ -260,7 +308,7 @@ def update_desc(
             alts = "|".join(re.escape(x) for x in unique)
             rest = re.sub(rf"^(?:{alts}):.*(?:\n|$)", "", rest, flags=re.MULTILINE)
     rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
-    head = "\n".join(lines)
+    head = "\n".join(dict.fromkeys(lines))
     return "\n\n".join(part for part in (head, rest) if part)
 
 
@@ -277,6 +325,7 @@ def update_desc_fields(
     key in `new_lines`. A line the user has edited or removed is left alone, and
     a field with no line yet gets one unless the label already appears.
     """
+    text = repair_description(text, old_lines)
     present = set(text.splitlines())
     lines = [
         line
@@ -284,7 +333,8 @@ def update_desc_fields(
         if old_lines.get(key) in present
         or (key not in old_lines and not has_desc_line(text, new_labels[key]))
     ]
-    return update_desc(text, [], lines, replace_exact=list(old_lines.values()))
+    updated = update_desc(text, [], lines, replace_exact=list(old_lines.values()))
+    return repair_description(updated, new_lines)
 
 
 # How titles are written, matching auction listings like
@@ -297,17 +347,22 @@ C_AND_R_TITLE_TEXT = "C&R"
 _QUALIFIERS = frozenset({"condition", "ca_legality", "c_and_r"})
 
 
+_SERIAL_LABELS = r"(?:S/?N\s*:\s*)+"
+
+
 def _value(lot: Lot, key: str, prefix_for: dict[str, str], legacy: bool) -> str:
     """A field as written in the title. `legacy` is the older style
     ("S/N: X", plain condition and CA legality), recognised when replacing
     the generated parts of titles written before."""
-    text = field_text(lot, key)
+    text = _single_line(field_text(lot, key))
     if not text:
         return ""
     if is_custom_key(key):
-        prefix = prefix_for.get(key, "")
+        prefix = _single_line(prefix_for.get(key, ""))
         return f"{prefix} {text}" if prefix else text
     if key == "serial":
+        # A pasted identifier may already include the generated label.
+        text = re.sub(rf"^{_SERIAL_LABELS}", "", text, flags=re.IGNORECASE) or text
         return f"S/N: {text}" if legacy else f"SN: {text}"
     if key == "barrel_length":
         return f"Barrel length: {text}"
@@ -322,17 +377,15 @@ def _value(lot: Lot, key: str, prefix_for: dict[str, str], legacy: bool) -> str:
     return text
 
 
-def _starts(text: str, part: str) -> bool:
-    """`text` starts with the word(s) `part` (case-insensitive)."""
-    return text.casefold().startswith(part.casefold()) and (
-        len(text) == len(part) or text[len(part)] == " "
-    )
-
-
-def _ends(text: str, part: str) -> bool:
-    return text.casefold().endswith(part.casefold()) and (
-        len(text) == len(part) or text[-len(part) - 1] == " "
-    )
+def _edge_pattern(key: str, part: str, end: bool) -> re.Pattern:
+    """Match generated words across pasted whitespace, not inside other words."""
+    pattern = r"\s+".join(map(re.escape, part.split()))
+    if key == "serial":
+        # Accept older labels, repeated labels and missing spaces after a colon.
+        value = part.partition(":")[2]
+        pattern = _SERIAL_LABELS + r"\s+".join(map(re.escape, value.split()))
+    edge = rf"(?<!\S){pattern}\Z" if end else rf"\A{pattern}(?!\S)"
+    return re.compile(edge, re.IGNORECASE)
 
 
 def _strip(
@@ -355,8 +408,7 @@ def _strip(
         if key == "c_and_r":
             return "C&R ELIGIBLE", current
         if not legacy:
-            if key == "serial":
-                return current, _value(lot, key, prefix_for, True)
+            # Serial variants are handled by _edge_pattern.
             if key == "condition":
                 return current, f"- {field_text(lot, key)}"
             if key == "ca_legality":
@@ -377,19 +429,22 @@ def _strip(
             if key in {"serial", "condition", "ca_legality", "c_and_r", "barrel_length"}
             or (is_custom_key(key) and prefix_for.get(key, ""))
         }
-        matches = _ends if end else _starts
+        patterns = {
+            key: [(p, _edge_pattern(key, p, end)) for p in values if p]
+            for key, values in variants.items()
+        }
 
-        def take(value: str, part: str) -> str:
-            return (value[: -len(part)] if end else value[len(part) :]).strip()
+        def take(value: str, match: re.Match) -> str:
+            return (value[: match.start()] if end else value[match.end() :]).strip()
 
         first = True
         while text:
             candidate = text
             seen = set()
             for key in keys:
-                for part in variants[key]:
-                    if part and matches(candidate, part):
-                        candidate = take(candidate, part)
+                for part, pattern in patterns[key]:
+                    if match := pattern.search(candidate):
+                        candidate = take(candidate, match)
                         seen.add(key)
                         # Do not swallow another field with the same wording.
                         shared = any(
@@ -402,9 +457,9 @@ def _strip(
                             while True:
                                 duplicate = next(
                                     (
-                                        p
-                                        for p in variants[key]
-                                        if p and matches(candidate, p)
+                                        m
+                                        for _, p in patterns[key]
+                                        if (m := p.search(candidate))
                                     ),
                                     None,
                                 )

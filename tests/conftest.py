@@ -25,6 +25,10 @@ def _isolated_home(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
+    from simple_auction.services import backup
+
+    monkeypatch.setattr(backup, "AUTO_ROOT", home / "automatic-backups")
+    monkeypatch.setattr(backup, "STATUS_PATH", home / "last-backup.json")
     return home
 
 

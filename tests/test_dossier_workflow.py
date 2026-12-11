@@ -195,6 +195,7 @@ def test_existing_research_survives_save_and_reopen(window):
     assert window.flush()
     loaded = catalogue.load(window._path(auction), window._details(auction))[0]
     assert loaded.dossier["research"] == [record]
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert window.form.collect().dossier["research"] == [record]

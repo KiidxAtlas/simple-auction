@@ -37,6 +37,17 @@ QWidget#workspaceHeader {
     border-bottom: 1px solid $border;
 }
 
+/* The open auction's commands, one slim row under the app bar. */
+QWidget#auctionBar {
+    background: $bg;
+    border-bottom: 1px solid $border;
+}
+
+QLabel#auctionSummary {
+    font-weight: 600;
+    padding-right: 6px;
+}
+
 QLabel#appName {
     font-size: ${fs_heading}px;
     font-weight: 700;
@@ -257,6 +268,82 @@ QPushButton#lookupLink:focus {
 
 /* ---- Inputs -------------------------------------------------------- */
 
+/* Disclosure headers (Consignment): read as a card title, not a button. */
+QPushButton#disclosure,
+QPushButton#disclosure:checked {
+    background: transparent;
+    border: 1px solid transparent;
+    color: $text;
+    font-size: ${fs_heading}px;
+    font-weight: 600;
+    text-align: left;
+    padding: 4px 0;
+}
+
+QPushButton#disclosure:hover {
+    color: $accent;
+}
+
+QPushButton#disclosure:focus {
+    border: 1px solid transparent;
+    border-bottom: 2px solid $accent;
+    padding: 4px 0 3px 0;
+}
+
+/* Auction commands: quiet buttons that light up on hover. */
+QPushButton#toolbarButton {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 5px 10px;
+}
+
+QPushButton#toolbarButton:hover {
+    background: $hover;
+    border-color: $field_border;
+}
+
+QPushButton#toolbarButton:focus {
+    border: 2px solid $accent;
+    padding: 4px 9px;
+}
+
+/* The backup reminder in the app bar: amber, clickable. */
+QPushButton#warningChip {
+    background: transparent;
+    border: 1px solid $warning;
+    border-radius: 12px;
+    color: $warning;
+    padding: 3px 10px;
+    font-size: ${fs_small}px;
+    font-weight: 600;
+}
+
+QPushButton#warningChip:hover {
+    background: $hover;
+}
+
+QPushButton#warningChip:focus {
+    border: 2px solid $warning;
+    padding: 2px 9px;
+}
+
+/* Command palette (Ctrl+K). */
+QListWidget#paletteResults {
+    background: transparent;
+    border: none;
+    outline: 0;
+}
+
+QListWidget#paletteResults::item {
+    padding: 7px 10px;
+    border-radius: 6px;
+}
+
+QListWidget#paletteResults::item:selected {
+    background: $accent_soft;
+    color: $text;
+}
+
 QLineEdit,
 QPlainTextEdit,
 QComboBox {
@@ -286,12 +373,16 @@ QPlainTextEdit:focus {
     padding: 6px 8px;
 }
 
-/* Review errors stay visible while a field is hovered or focused. */
+/* Review errors stay visible while a field is hovered or focused. Red means
+   something to fix; photos can be added later, so they get amber. */
 QLineEdit[reviewIssue="true"],
 QPlainTextEdit[reviewIssue="true"],
-QComboBox[reviewIssue="true"],
-QFrame#photoDrop[reviewIssue="true"] {
+QComboBox[reviewIssue="true"] {
     border-color: $danger;
+}
+
+QFrame#photoDrop[reviewIssue="true"] {
+    border-color: $warning;
 }
 
 QLineEdit:disabled,
@@ -332,6 +423,30 @@ QCheckBox:focus {
     color: $accent;
 }
 
+/* A visible box in both themes (Fusion's own is faint on light surfaces). */
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1px solid $muted;
+    border-radius: 4px;
+    background: $field;
+}
+
+QCheckBox::indicator:hover {
+    border-color: $accent;
+}
+
+QCheckBox::indicator:checked {
+    background: $accent;
+    border-color: $accent;
+    image: url($check);
+}
+
+QCheckBox::indicator:disabled {
+    background: $bg;
+    border-color: $border;
+}
+
 /* A checkbox in a field grid, as tall as the inputs beside it. */
 QCheckBox#fieldCheck {
     min-height: 34px;
@@ -351,13 +466,28 @@ QLabel#breadcrumb {
     font-weight: 600;
 }
 
+/* Save state: a small one-line pill beside the breadcrumb. */
 QLabel#saveState {
     color: $muted;
     font-size: ${fs_small}px;
+    background: $hover;
+    border-radius: 9px;
+    padding: 2px 9px;
+}
+
+QLabel#saveState[state="saved"] {
+    color: $accent;
+    background: $accent_soft;
+}
+
+QLabel#saveState[state="pending"] {
+    color: $warning;
 }
 
 QLabel#saveState[state="error"] {
     color: $danger;
+    background: transparent;
+    border: 1px solid $danger;
     font-weight: 600;
 }
 

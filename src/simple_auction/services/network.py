@@ -227,6 +227,16 @@ def number(value):
     return value
 
 
+def _shared_assets_path(identity):
+    return Path(".shared") / identity
+
+
+def _shared_photo_name(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid photo identity")
+    return digest + ".jpg"
+
+
 class Database:
     def __init__(self, config):
         self.config = config
@@ -259,7 +269,7 @@ class Database:
             self.identity = db.execute(
                 "SELECT value FROM meta WHERE key='identity'"
             ).fetchone()[0]
-        self.assets = self.config.photos_dir / ".shared" / self.identity
+        self.assets = self.config.photos_dir / _shared_assets_path(self.identity)
         self._migrate()
         self._backfill_output()
         self._fix_photos()
@@ -419,9 +429,43 @@ class Database:
         )
 
     def asset(self, digest):
-        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-            raise ValueError("Invalid photo identity")
-        return self.assets / (digest + ".jpg")
+        return self.assets / _shared_photo_name(digest)
+
+    @staticmethod
+    def photo_expectations(db):
+        """Return expected photo paths (relative to Photos) and hashes in a snapshot."""
+        tables = {
+            name
+            for (name,) in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        filenames = {}
+
+        def collect(record):
+            photos = record["photos"]
+            if not isinstance(photos, list):
+                raise TypeError("Invalid shared photo list")
+            for digest in photos:
+                filenames[_shared_photo_name(digest)] = digest
+
+        if "records" in tables:
+            for (raw,) in db.execute("SELECT data FROM records WHERE kind='lot'"):
+                collect(json.loads(raw))
+        if "photo_publications" in tables:
+            for (raw,) in db.execute("SELECT data FROM photo_publications"):
+                collect(json.loads(raw))
+        if "recovery" in tables:
+            for (raw,) in db.execute("SELECT payload FROM recovery"):
+                for record in json.loads(raw)["records"]:
+                    collect(record)
+        if not filenames:
+            return {}
+        row = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()
+        if not row or not re.fullmatch(r"[a-f0-9]{32}", row[0]):
+            raise ValueError("Invalid shared database identity")
+        folder = _shared_assets_path(row[0])
+        return {folder / name: digest for name, digest in filenames.items()}
 
     def store_photo(self, raw):
         if len(raw) > 12 * 1024 * 1024:
@@ -565,8 +609,11 @@ class Database:
         journal = folder / f".{lot}.transaction"
         with storage.lock:
             storage.recover(journal)
+            existing = image.lot_photo_files(lot, folder)
             wanted = {
-                folder / f"{image.image_name(lot, i)}.jpg": self.asset(digest)
+                image.saved_photo_target(
+                    folder / f"{image.image_name(lot, i)}.jpg", existing
+                ): self.asset(digest)
                 for i, digest in enumerate(record["photos"])
             }
             changes = {}
@@ -574,8 +621,9 @@ class Database:
                 raw = source.read_bytes()
                 if not path.exists() or path.read_bytes() != raw:
                     changes[path] = raw
-            for path in image.lot_photo_files(lot, folder):
-                if path not in wanted:
+            for path in existing:
+                # Only remove app-published JPG copies; leave manually named variants alone.
+                if path not in wanted and path.suffix == ".jpg":
                     changes[path] = None
             if changes:
                 storage.commit(changes, journal)
@@ -644,7 +692,14 @@ class Database:
                     )
                 return auction
             if op == "photo":
-                return base64.b64encode(self.asset(args["hash"]).read_bytes()).decode()
+                try:
+                    raw = self.asset(args["hash"]).read_bytes()
+                except FileNotFoundError:
+                    raise NetworkError(
+                        "A shared photo is missing from the host’s Photos folder. "
+                        "Check the folder on the host or restore the missing photo from a backup."
+                    ) from None
+                return base64.b64encode(raw).decode()
             if op in {"new_auction", "new_lot"}:
                 # Offline edits are replayed with a request identity: a retry
                 # after a lost response returns the same record instead of

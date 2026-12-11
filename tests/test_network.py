@@ -310,6 +310,30 @@ def test_photos_transfer_and_removal_are_version_checked(clients, tmp_path, host
     assert host.db.asset(updated["photos"][0]).is_file()
 
 
+def test_materializing_shared_lot_reports_missing_host_photo(
+    clients, host, config, tmp_path
+):
+    editor, reader = clients
+    original = record(editor)
+    lot = editor.materialize(original)
+    source = tmp_path / "new.jpg"
+    Image.new("RGB", (160, 120), "red").save(source)
+    lot.photos = [source]
+    saved = editor.save_lot(41000, lot, original)
+    asset = host.db.asset(saved["photos"][0])
+    expected = asset.read_bytes()
+    asset.unlink()
+
+    with pytest.raises(
+        network.NetworkError, match="shared photo is missing from the host"
+    ):
+        reader.materialize(record(reader))
+
+    assert record(reader) == saved
+    assert not asset.exists()
+    assert (config.auction_photos_dir(41000) / "41000.jpg").read_bytes() == expected
+
+
 def test_different_buyers_merge_and_same_buyer_conflicts(clients):
     a, b = clients
     initial = save_batch(a, network.batch_data(batch()))

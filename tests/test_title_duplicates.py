@@ -7,6 +7,8 @@ import pytest
 from simple_auction.models import Lot
 from simple_auction.services.title_layout import (
     DEFAULT_FIELDS,
+    desc_line_map,
+    repair_description,
     update_desc_fields,
     update_title,
 )
@@ -18,6 +20,7 @@ from simple_auction.ui.components.lot_form import LotForm
     [
         ("SN: A1 SN: A1", {"serial": "A1"}, "SN: A1"),
         ("SN: A1 S/N: A1", {"serial": "A1"}, "SN: A1"),
+        ("SN: S/N: A1", {"serial": "S/N: A1"}, "SN: A1"),
         ("LEGAL FOR CA LEGAL FOR CA", {"ca_legality": "Legal for CA"}, "LEGAL FOR CA"),
         ("OK FOR CA LEGAL FOR CA", {"ca_legality": "Legal for CA"}, "LEGAL FOR CA"),
         (
@@ -179,3 +182,46 @@ def test_update_desc_fields_moves_only_intact_generated_lines(text, new, expecte
     old = {"make": "Make: Colt"} if text.startswith("Make: Colt") else {}
     lines = {key: f"{labels[key]}: {value}" for key, value in new.items()}
     assert update_desc_fields(text, old, lines, labels) == expected
+
+
+def test_pasted_title_spacing_and_repeated_labels_survive_field_changes_once():
+    fields = ["make", "model", "title", "serial"]
+    old = Lot(1, make="Blue Moon", model="Pear", serial="A1", title_fields=fields)
+    new = replace(old, serial="B2", make="Green Moon")
+    title = "Blue  Moon Pear Blue\tMoon Pear echo  echo SN:A1 S/N: SN:  A1"
+    expected = "Green Moon Pear echo  echo SN: B2"
+    assert update_title(title, old, fields, new, fields) == expected
+    assert update_title(expected, new, fields, new, fields) == expected
+
+
+def test_repair_description_leaves_manual_lines_and_deleted_fields_alone():
+    lines = {"make": "Make: Blue Moon", "model": "Model: Pear"}
+    manual = "Make: Blue Moon (edited)\nEcho  echo\nEcho  echo\nCondition: Good. Fine. Notes."
+    desc = f" make : Blue\tMoon \nMake: Blue Moon\n\n{manual}\n\nCondition: Good. Fine.\n\nCondition: Good. Fine."
+    expected = f"Make: Blue Moon\n\n{manual}\n\nCondition: Good. Fine."
+    for _ in range(3):
+        desc = repair_description(desc, lines, "Good", "Fine.")
+        assert desc == expected
+
+
+def test_field_edit_adopts_generated_copies_but_respects_manual_label():
+    text = "Make::  Blue Moon\r\nMake: Blue Moon\r\n\r\n model : My words"
+    labels = {"make": "Make:", "model": "Model"}
+    old = {"make": "Make: Blue Moon"}
+    new = desc_line_map(Lot(1, make="Green\nMoon", model="Pear"), list(labels), labels)
+    updated = update_desc_fields(text, old, new, labels)
+    assert updated == "Make: Green Moon\n\nmodel : My words"
+    assert update_desc_fields(updated, new, new, labels) == updated
+
+
+def test_existing_and_pasted_duplicates_repaired_in_editor():
+    form = LotForm()
+    text = "Make: Atlas\nmake ::  Atlas\nHandwritten note.\nMake: Atlas (edited)"
+    expected = "Make: Atlas\nHandwritten note.\nMake: Atlas (edited)"
+    form.load(Lot(lot_number=41000, make="Atlas", desc=text), 41000)
+    assert form.desc.toPlainText() == expected
+    assert form.is_dirty()
+    form.desc.setPlainText(text)
+    assert form.collect_for_save().desc == expected
+    assert form.collect_for_save().desc == expected
+    form.deleteLater()

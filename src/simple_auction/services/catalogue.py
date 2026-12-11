@@ -5,7 +5,14 @@ from copy import deepcopy
 from pathlib import Path
 
 from simple_auction.models import Lot
-from simple_auction.services import excel, image, lot_details, recovery, storage
+from simple_auction.services import (
+    excel,
+    image,
+    lot_details,
+    photo_state,
+    recovery,
+    storage,
+)
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +62,7 @@ def save(
     lot: Lot,
     *,
     photos_changed: bool = True,
+    expected_photos: photo_state.PhotoState | None = None,
 ) -> tuple[list[Path], dict[Path, bytes]]:
     """Commit a lot; a text-only save never replaces the stored photo list."""
     with storage.lock:
@@ -62,26 +70,47 @@ def save(
         # Validate sidecar before doing expensive image work or touching files.
         details_data = lot_details.prepare(details, [lot])
         workbook_data = excel.prepare_lot(workbook, lot)
+        manifest = photo_state.manifest_path(details)
+        expectations = photo_state.read_expectations(manifest)
+        number = lot.lot_number
+        current = photo_state.inspect(photos_dir, number, expectations.get(number, []))
         if photos_changed:
-            changes, photos = image.prepare_photos(
-                lot.lot_number, lot.photos, photos_dir
-            )
+            if expected_photos is not None and (
+                current.files != expected_photos.files
+                or current.signature != expected_photos.signature
+                or (expected_photos.available and not current.available)
+            ):
+                raise photo_state.PhotoConflict(
+                    "Photos changed on disk. Reload saved photos before editing them again."
+                )
+            if current.missing:
+                raise photo_state.PhotoConflict(current.warning(photos_dir.parent))
+            changes, photos = image.prepare_photos(number, lot.photos, photos_dir)
         else:
             changes = {}
-            photos = image.lot_photo_files(lot.lot_number, photos_dir)
+            photos = list(current.files)
+        photo_files_changed = bool(changes)
         removed = {p: p.read_bytes() for p, data in changes.items() if data is None}
+        if photos_changed and (photo_files_changed or number not in expectations):
+            # First saves have no previous photo bytes in Version History.
+            saved = {p: changes.get(p) or p.read_bytes() for p in photos}
+            changes[recovery.photo_copy_path(details, number)] = (
+                recovery.photo_copy(saved) if saved else None
+            )
+        if photos_changed or (number not in expectations and photos):
+            names = [p.name for p in photos]
+            if expectations.get(number) != names:
+                expectations[number] = names
+                changes[manifest] = photo_state.encode(expectations)
         previous = load(workbook, details)
         old = next((v for v in previous if v.lot_number == lot.lot_number), None)
         if old is not None and (
-            changes
+            photo_files_changed
             or any(
                 getattr(old, k) != getattr(lot, k) for k in vars(old) if k != "photos"
             )
         ):
-            old_photos = {
-                p: p.read_bytes()
-                for p in image.lot_photo_files(lot.lot_number, photos_dir)
-            }
+            old_photos = {p: p.read_bytes() for p in current.files}
             recovery.archive_local(
                 details, "revision", [old], old_photos, workbook=workbook
             )
@@ -111,6 +140,14 @@ def delete(
         storage.recover(storage.journal_path(workbook))
         details_data = lot_details.prepare_delete(details, numbers)
         workbook_data = excel.prepare_delete(workbook, numbers)
+        manifest = photo_state.manifest_path(details)
+        expectations = photo_state.read_expectations(manifest)
+        for number in numbers:
+            state = photo_state.inspect(
+                photos_dir, number, expectations.get(number, [])
+            )
+            if state.missing:
+                raise photo_state.PhotoConflict(state.warning(photos_dir.parent))
         removed = {
             p: p.read_bytes()
             for number in numbers
@@ -119,6 +156,12 @@ def delete(
         saved = [v for v in load(workbook, details) if v.lot_number in numbers]
         recovery.archive_local(details, "lots", saved, removed, workbook=workbook)
         changes = dict.fromkeys(removed)
+        for number in numbers:
+            changes[recovery.photo_copy_path(details, number)] = None
+        if numbers.intersection(expectations):
+            changes[manifest] = photo_state.encode(
+                {n: names for n, names in expectations.items() if n not in numbers}
+            )
         changes[workbook] = workbook_data
         changes[details] = details_data
         _commit(workbook, changes)
@@ -143,6 +186,26 @@ def restore(
                 "A photo with that name already exists; nothing was overwritten."
             )
         changes: dict[Path, bytes | None] = dict(photos)
+        manifest = photo_state.manifest_path(details)
+        expectations = photo_state.read_expectations(manifest)
+        for lot in added:
+            number = lot.lot_number
+            expectations[number] = [
+                p.name
+                for p in photos
+                if image.lot_photo_index(number, p.name) is not None
+            ]
+            if expectations[number]:
+                changes[recovery.photo_copy_path(details, number)] = (
+                    recovery.photo_copy(
+                        {
+                            p: raw
+                            for p, raw in photos.items()
+                            if p.name in expectations[number]
+                        }
+                    )
+                )
+        changes[manifest] = photo_state.encode(expectations)
         changes[workbook] = workbook_data
         changes[details] = details_data
         _commit(workbook, changes)
@@ -152,6 +215,15 @@ def delete_auction(workbook: Path, details: Path, photos_dir: Path) -> None:
     """Archive all lots/photos durably before the transactional removal."""
     with storage.lock:
         lots = load(workbook, details)
+        manifest = photo_state.manifest_path(details)
+        expectations = photo_state.read_expectations(manifest)
+        for lot in lots:
+            number = lot.lot_number
+            state = photo_state.inspect(
+                photos_dir, number, expectations.get(number, [])
+            )
+            if state.missing:
+                raise photo_state.PhotoConflict(state.warning(photos_dir.parent))
         photos = {
             p: p.read_bytes()
             for lot in lots
@@ -159,8 +231,12 @@ def delete_auction(workbook: Path, details: Path, photos_dir: Path) -> None:
         }
         recovery.archive_local(details, "auction", lots, photos, workbook=workbook)
         changes = dict.fromkeys(photos)
+        for lot in lots:
+            changes[recovery.photo_copy_path(details, lot.lot_number)] = None
         changes[workbook] = None
         changes[details] = None
+        if manifest.exists():
+            changes[manifest] = None
         _commit(workbook, changes)
         # Empty directories are not transaction data. Leave unknown files alone.
         if photos_dir.exists() and not any(photos_dir.iterdir()):

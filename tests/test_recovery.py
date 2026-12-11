@@ -6,7 +6,14 @@ import pytest
 from PIL import Image
 
 from simple_auction.models import Lot
-from simple_auction.services import catalogue, excel, lot_details, network, recovery
+from simple_auction.services import (
+    catalogue,
+    excel,
+    lot_details,
+    network,
+    photo_state,
+    recovery,
+)
 from simple_auction.services.config import Config
 
 
@@ -31,11 +38,31 @@ def test_local_delete_survives_reopen_and_restores_details_photos(saved):
     entry = recovery.list_local(replace(config))[0]
     assert entry["kind"] == "lots"
     assert catalogue.load(workbook, details) == []
+    manifest = photo_state.manifest_path(details)
+    assert photo_state.read_expectations(manifest) == {}
     recovery.restore_local(replace(config), entry["id"])
     assert catalogue.load(workbook, details)[0].make == lot.make
     assert (photos / "41001.jpg").read_bytes() == original
+    assert photo_state.read_expectations(manifest) == {41001: ["41001.jpg"]}
     with pytest.raises(ValueError, match="number"):
         recovery.restore_local(config, entry["id"])
+
+
+@pytest.mark.parametrize("whole_auction", [False, True])
+def test_missing_saved_photo_blocks_deletion_without_changing_records(
+    saved, whole_auction
+):
+    config, workbook, details, photos, _ = saved
+    manifest = photo_state.manifest_path(details)
+    before = {path: path.read_bytes() for path in (workbook, details, manifest)}
+    (photos / "41001.jpg").unlink()
+    with pytest.raises(photo_state.PhotoConflict, match="1 saved photo is missing"):
+        if whole_auction:
+            catalogue.delete_auction(workbook, details, photos)
+        else:
+            catalogue.delete(workbook, details, photos, {41001})
+    assert {path: path.read_bytes() for path in before} == before
+    assert not recovery.list_local(config)
 
 
 def test_local_archive_failure_stops_deletion_and_edit(saved, monkeypatch):

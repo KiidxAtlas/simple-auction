@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 — 2026-12-11
+
+### Added
+
+- Restore missing standalone lot photos directly from the editor when a saved copy is available. New photo saves keep a recovery copy in the data folder.
+- Create daily automatic backups on standalone and host installations and show backup status in the app.
+- Find catalogue actions from the command palette and see which lots need attention.
+
+### Fixed
+
+- Repair repeated generated title and description text and inconsistent label spacing when opening or saving lots, while preserving handwritten notes.
+- Warn before switching to an incomplete Photos folder and prevent stale photo edits from overwriting changes on disk.
+- Check tracked standalone photos and shared photo assets before accepting a backup.
+
 ## 0.2.1 — 2026-12-08
 
 ### Fixed

@@ -22,8 +22,10 @@ def app():
 
 
 def _complete(number: int, **fields) -> models.Lot:
-    """Title and condition set; no make, model, photos or dossier."""
-    return models.Lot(number, title="Colt", condition="Good", **fields)
+    """Basic fields set; no make, model, photos or dossier."""
+    return models.Lot(
+        number, title="Colt", condition="Good", owner="J. Smith", **fields
+    )
 
 
 def _visible_lots(sidebar: LotSidebar) -> list[int]:
@@ -39,13 +41,14 @@ def _visible_lots(sidebar: LotSidebar) -> list[int]:
 @pytest.mark.parametrize(
     ("lot", "missing"),
     [
-        (models.Lot(1), ["Title", "Condition"]),
-        (models.Lot(1, title="Colt"), ["Condition"]),
-        (models.Lot(1, condition="Good"), ["Title"]),
+        (models.Lot(1), ["Title", "Condition", "Owner"]),
+        (models.Lot(1, title="Colt"), ["Condition", "Owner"]),
+        (models.Lot(1, condition="Good"), ["Title", "Owner"]),
+        (models.Lot(1, title="Colt", condition="Good"), ["Owner"]),
         (_complete(1), []),
     ],
 )
-def test_missing_fields_are_only_title_and_condition(app, lot, missing):
+def test_missing_basic_fields(app, lot, missing):
     assert missing_fields(lot) == missing
 
 
@@ -62,16 +65,16 @@ def test_complete_lot_without_dossier_is_not_flagged(app):
     sidebar.deleteLater()
 
 
-def test_missing_title_and_condition_are_flagged_and_filterable(app):
+def test_missing_basic_fields_are_flagged_and_filterable(app):
     sidebar = LotSidebar()
     sidebar.populate(
         {1000: [models.Lot(1000), _complete(1001), models.Lot(1002, title="Colt")]}
     )
     assert sidebar.attention.text() == "Needs attention (2)"
-    assert "Still needs: Title, Condition" in sidebar._lot_item(1000, 1000).data(
+    assert "Still needs: Title, Condition, Owner" in sidebar._lot_item(1000, 1000).data(
         0, ACCESSIBLE_ROLE
     )
-    assert "Still needs: Condition" in sidebar._lot_item(1000, 1002).data(
+    assert "Still needs: Condition, Owner" in sidebar._lot_item(1000, 1002).data(
         0, ACCESSIBLE_ROLE
     )
     sidebar.attention.setChecked(True)
@@ -105,13 +108,23 @@ def test_malformed_dossier_does_not_affect_sidebar(app):
     sidebar.deleteLater()
 
 
-def test_updating_a_lot_clears_its_attention_flag(app):
+def test_assigning_an_owner_clears_the_attention_flag(app):
     sidebar = LotSidebar()
-    sidebar.populate({1000: [models.Lot(1000)], 2000: [_complete(2000)]})
+    unassigned = models.Lot(1000, title="Colt", condition="Good", owner="  ")
+    sidebar.populate({1000: [unassigned]})
     assert sidebar.attention.text() == "Needs attention (1)"
+    item = sidebar._lot_item(1000, 1000)
+    assert item.data(0, ACCESSIBLE_ROLE) == "Lot 1000: Colt, Still needs: Owner"
+    sidebar.attention.setChecked(True)
+    assert _visible_lots(sidebar) == [1000]
     sidebar.update_lot(1000, _complete(1000))
     assert sidebar.attention.text() == "Needs attention (0)"
-    assert sidebar._lot_item(1000, 1000).data(0, ACCESSIBLE_ROLE) == "Lot 1000: Colt"
+    assert item.data(0, ACCESSIBLE_ROLE) == "Lot 1000: Colt"
+    # Editing refreshes the badge and count in place without moving the selection.
+    # Reapplying the filter uses the updated owner.
+    sidebar.attention.setChecked(False)
+    sidebar.attention.setChecked(True)
+    assert _visible_lots(sidebar) == []
     sidebar.deleteLater()
 
 

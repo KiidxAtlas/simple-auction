@@ -7,10 +7,11 @@ from threading import RLock
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
-from simple_auction.services import backup
+from simple_auction.services import backup, lot_details, photo_state
 from simple_auction.services.config import Config
-from simple_auction.services.network import Sharing
+from simple_auction.services.network import Database, LocalClient, Sharing
 
 
 @pytest.fixture
@@ -80,6 +81,86 @@ def test_sqlite_snapshot_includes_uncheckpointed_wal(configured, tmp_path):
             assert snapshot.execute("SELECT value FROM data").fetchall() == [
                 ("latest",)
             ]
+
+
+def add_shared_photo(config, tmp_path):
+    # The ZIP-only fixture includes a placeholder, not a migratable shipping batch.
+    (config.data_dir / "shipping" / "batch.json").unlink()
+    db = Database(config)
+    client = LocalClient(db, tmp_path / "cache")
+    auction = client.new_auction(config.step)
+    original = client.new_lot(auction, config.step)
+    lot = client.materialize(original)
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (160, 120), "red").save(source)
+    lot.photos = [source]
+    saved = client.save_lot(auction, lot, original)
+    return client, auction, saved
+
+
+@pytest.mark.parametrize("in_recovery", [False, True], ids=["active", "recovery"])
+@pytest.mark.parametrize("problem", ["missing", "corrupt"])
+def test_backup_rejects_damaged_referenced_shared_photo(
+    configured, tmp_path, in_recovery, problem
+):
+    client, auction, saved = add_shared_photo(configured, tmp_path)
+    asset = client.db.asset(saved["photos"][0])
+    if in_recovery:
+        assert client.request("delete", auction=auction, numbers=None, expected=[saved])
+    if problem == "missing":
+        asset.unlink()
+    else:
+        asset.write_bytes(b"different bytes under the same hash")
+
+    with pytest.raises(backup.BackupError, match=rf"Shared photo.*{problem}"):
+        make(configured, tmp_path, database=client.db)
+
+    assert not (tmp_path / "backup.zip").exists()
+    assert not (tmp_path / "status.json").exists()
+
+
+@pytest.mark.parametrize("photos_relative", [None, ".", "data/photos"])
+def test_backup_preserves_shared_photos_at_each_root(
+    configured, tmp_path, photos_relative
+):
+    if photos_relative is not None:
+        configured.photos_dir = configured.base_dir / photos_relative
+        configured.photos_dir.mkdir(parents=True, exist_ok=True)
+    client, auction, saved = add_shared_photo(configured, tmp_path)
+    asset = client.db.asset(saved["photos"][0])
+    result = make(configured, tmp_path, database=client.db)
+    restored = backup.restore_backup(result.path, tmp_path / "restored")
+    restored_db = Database(restored.config)
+    with restored_db.connect() as db:
+        assert restored_db.snapshot(db)["auctions"][str(auction)] == [saved]
+    assert restored_db.asset(saved["photos"][0]).read_bytes() == asset.read_bytes()
+
+
+@pytest.mark.parametrize("saved_filename", [None, "41000.JPG", "41000.jpg"])
+def test_standalone_backup_requires_expected_photo_exactly(
+    configured, tmp_path, saved_filename
+):
+    auction = 41000
+    details = lot_details.details_path(configured.data_dir, auction)
+    photo_state.manifest_path(details).write_bytes(
+        photo_state.encode({41000: ["41000.jpg"]})
+    )
+    if saved_filename:
+        folder = configured.auction_photos_dir(auction)
+        folder.mkdir()
+        (folder / saved_filename).write_bytes(b"photo bytes")
+    if saved_filename == "41000.jpg":
+        result = make(configured, tmp_path)
+        restored = backup.restore_backup(result.path, tmp_path / "restored")
+        restored_folder = restored.config.auction_photos_dir(auction)
+        assert (restored_folder / saved_filename).read_bytes() == b"photo bytes"
+    else:
+        with pytest.raises(
+            backup.BackupError, match="missing for auction 41000, lot 41000"
+        ):
+            make(configured, tmp_path)
+        assert not (tmp_path / "backup.zip").exists()
+        assert not (tmp_path / "status.json").exists()
 
 
 def test_host_requires_database_and_remote_cache_cannot_claim_full_backup(

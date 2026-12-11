@@ -733,6 +733,7 @@ def test_joining_window_keeps_working_offline_and_syncs_when_host_returns(
         b.open_lot(auction, first)
         assert b.client.offline
         assert "Offline" in b.network_status.text()
+        b.form.owner.setText("J. Smith")
         b.form.title.setText("Edited offline")
         assert b.flush()
         assert b.form.save_state.text().startswith(

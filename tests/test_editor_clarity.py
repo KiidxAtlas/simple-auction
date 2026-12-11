@@ -269,6 +269,7 @@ def test_live_edits_refresh_highlights_and_new_lot_does_not_inherit_them(window)
     form.model.setText("Python")
     assert "model" not in _flagged(form)
     assert _flagged(form) == _expected_flags(form)
+    form.owner.setText("J. Smith")
     window.create_lot(auction)
     assert "make" in _flagged(form)
     assert _flagged(form) == _expected_flags(form)
@@ -290,6 +291,7 @@ def test_research_dossier_survives_a_normal_save(window):
     loaded = catalogue.load(window._path(auction), window._details(auction))[0]
     assert loaded.make == "Colt"
     assert loaded.dossier["research"] == [record]
+    window.form.owner.setText("J. Smith")
     window.create_lot(auction)
     window.open_lot(auction, number)
     assert window.form.collect().dossier["research"] == [record]

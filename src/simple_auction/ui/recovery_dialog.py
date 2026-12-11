@@ -74,13 +74,14 @@ class RecoveryDialog(QDialog):
         self.config, self.client = config, client
         self.scope_auction, self.scope_lot = auction, lot_number
         self._payloads = {}
+        self.photos_restored = False
         self.setWindowTitle("Recover deleted items")
         self.resize(820, 640)
         layout = QVBoxLayout(self)
         label = QLabel(
             "Deleted lots and auctions can be restored with their photos. Existing numbers are never overwritten.\n"
-            "Previous saved revisions can be previewed and exported as snapshot.json and photos to a new folder; "
-            "copy text or add photos back manually. Unsaved drafts and rejected offline edits are never applied automatically."
+            "In an empty standalone lot, use Version history to restore just the photos from a previous revision. "
+            "You can also export a snapshot and add photos manually. Unsaved drafts and rejected offline edits are never applied automatically."
         )
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -131,6 +132,10 @@ class RecoveryDialog(QDialog):
         self.restore_button = QPushButton("&Restore deleted items")
         self.restore_button.clicked.connect(self.restore_selected)
         actions.addWidget(self.restore_button)
+        self.restore_photos_button = QPushButton("Restore &photos only…")
+        self.restore_photos_button.clicked.connect(self.restore_selected_photos)
+        self.restore_photos_button.setVisible(client is None and lot_number is not None)
+        actions.addWidget(self.restore_photos_button)
         self.show_button = QPushButton("&Show contents")
         self.show_button.clicked.connect(lambda: self._show_preview(self.selected()))
         actions.addWidget(self.show_button)
@@ -163,6 +168,7 @@ class RecoveryDialog(QDialog):
         self.restore_button.setEnabled(
             bool(entry and entry["kind"] in {"lots", "auction"})
         )
+        self.restore_photos_button.setEnabled(self._can_restore_photos(entry))
         self.export_button.setEnabled(bool(entry))
         self.show_button.setEnabled(bool(entry))
         if entry and entry["kind"] == DRAFT_KIND:
@@ -442,6 +448,48 @@ class RecoveryDialog(QDialog):
         return "\n".join(lines)
 
     # Actions -----------------------------------------------------------------
+
+    def _can_restore_photos(self, entry) -> bool:
+        return bool(
+            self.client is None
+            and self.scope_lot is not None
+            and entry
+            and entry["source"] == "local"
+            and entry["kind"] == "revision"
+            and entry["auction"] == self.scope_auction
+        )
+
+    def restore_selected_photos(self):
+        entry = self.selected()
+        if not self._can_restore_photos(entry):
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "Restore photos only",
+                f"Copy the photos from this revision back to lot {self.scope_lot}? "
+                "This only works if the lot has no photos. Lot details will not change.",
+                defaultButton=QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        try:
+            count = self.io(
+                lambda: recovery.restore_lot_photos(
+                    self.config, entry["id"], self.scope_auction, self.scope_lot
+                )
+            )
+        except (*HISTORY_ERRORS, KeyError) as e:
+            QMessageBox.warning(self, "Photos not restored", str(e))
+            return
+        self.photos_restored = True
+        QMessageBox.information(
+            self,
+            "Photos restored",
+            f"Restored {count} photo(s). Lot details were not changed.",
+        )
+        self.accept()
 
     def restore_selected(self):
         entry = self.selected()
